@@ -137,6 +137,9 @@ job. The job serializes releases, checks that its tested commit is still the
 current master both before preparing and immediately before dispatch, and
 uses a short-lived GitHub OIDC role. Pull requests never receive deployment
 credentials. A newer push does not cancel an SSM command already in progress.
+If the runner is interrupted while SSM is still running, the host lock prevents
+overlapping releases; a subsequent release can fail and needs to be retried after
+the earlier command finishes.
 
 The dedicated role and fixed `DanceStudioDeploy` SSM command document are
 defined in `infrastructure/github-deploy/`. Its separate Terraform backend
@@ -145,7 +148,9 @@ key. Initialize and apply it with the verified deployment instance and release
 bucket as `instance_id` and `release_bucket`. The IAM principal applying this
 configuration needs permission to manage the specific SSM document as well as
 the IAM role. Its OIDC trust is pinned to the repository's immutable owner and
-repository IDs and the `master` ref. Its permissions can upload only releases,
+repository IDs and the `master` ref. Before applying, confirm that this
+repository issues immutable OIDC subject claims; opt in to that format if needed.
+Its permissions can upload only releases,
 invoke only that fixed document on the selected instance, and read command
 status; it cannot directly read application secrets.
 
