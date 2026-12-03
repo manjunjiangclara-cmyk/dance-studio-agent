@@ -1,0 +1,305 @@
+"""Verify new owner workflows through intake, revision and atomic review."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from threading import Barrier
+from uuid import UUID
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from studio_copilot.agent.contracts import Draft, Routing, TrialInterpretation
+from studio_copilot.agent.session_actions import _details, _offer_text
+from studio_copilot.persistence.models import (
+    AgentRun,
+    ClassSession,
+    Conversation,
+    Enrolment,
+    Message,
+    SessionAction,
+    SessionAttendance,
+    Student,
+    StudioClass,
+)
+
+from .helpers import review, start
+
+pytestmark = pytest.mark.integration
+
+
+def route(kind, intent):
+    return Routing(
+        action=kind,
+        intents=[intent],
+        request_summary="Student request",
+        needs_clarification=False,
+        reason="Scripted for this scenario.",
+    )
+
+
+def test_absence_is_recorded_once_and_reused_for_makeup(rig, scenario, db_engine):
+    model = rig[1]
+    model.routing = route("absence_notice", "absence")
+    with Session(db_engine) as db, db.begin():
+        source = db.get(Message, scenario["source"])
+        source.body = "I can't come this Monday."
+        attendance_count = db.scalar(select(func.count()).select_from(SessionAttendance))
+    run = start(rig, scenario)
+    assert run["draft_details"]["action_proposal"]["kind"] == "absence_notice"
+    with Session(db_engine) as db:
+        assert db.scalar(select(SessionAction)) is None
+    result = review(rig[0], run, "approve")
+    assert result.status_code == 200, result.text
+    repeat = review(rig[0], run, "approve")
+    assert repeat.status_code == 200, repeat.text
+    assert repeat.json()["approved_response_id"] == result.json()["approved_response_id"]
+    with Session(db_engine) as db, db.begin():
+        record = db.scalars(select(SessionAction)).one()
+        assert record.source_message_id == scenario["source"]
+        assert record.received_at == db.get(Message, scenario["source"]).occurred_at
+        assert db.get(ClassSession, scenario["session"]).students == [scenario["student"]]
+        assert db.scalar(select(func.count()).select_from(SessionAttendance)) == attendance_count
+        followup = Message(
+            conversation_id=scenario["conversation"],
+            kind="student_email",
+            body="Could I make it up on Thursday?",
+            occurred_at=record.received_at + timedelta(hours=2),
+        )
+        db.add(followup)
+        db.flush()
+        next_scenario = {**scenario, "source": followup.id}
+    model.routing = None
+    followup_run = start(rig, next_scenario)
+    verified = next(
+        item["result"]
+        for item in followup_run["evidence"]
+        if item["tool"] == "verify_makeup_request"
+    )
+    assert verified["verified"]
+    assert verified["registered_notice"]
+    assert verified["absence_message_id"] == str(scenario["source"])
+
+
+def test_late_notice_records_the_notification(rig, scenario, db_engine):
+    rig[1].routing = route("absence_notice", "absence")
+    with Session(db_engine) as db, db.begin():
+        source = db.get(Message, scenario["source"])
+        source.body = "I missed my class on 2027-02-08."
+        source.occurred_at = db.get(ClassSession, scenario["session"]).ends_at + timedelta(hours=1)
+    run = start(rig, scenario)
+    result = review(rig[0], run, "approve")
+    assert result.status_code == 200, result.text
+    with Session(db_engine) as db:
+        assert (
+            db.scalars(select(SessionAction)).one().received_at
+            > db.get(ClassSession, scenario["session"]).starts_at
+        )
+
+
+@pytest.fixture
+def trial_request(db_engine, scenario):
+    with Session(db_engine) as db, db.begin():
+        original = db.get(ClassSession, scenario["session"])
+        cls = StudioClass(
+            name="Thursday Level 2",
+            level="Level 2",
+            term_id=original.regular_class.term_id,
+            location_id=original.regular_class.location_id,
+        )
+        start_at = datetime.fromisoformat("2027-02-11T18:00:00+11:00")
+        session = ClassSession(
+            regular_class=cls,
+            starts_at=start_at,
+            ends_at=start_at + timedelta(hours=1),
+            capacity=1,
+        )
+        student = Student(
+            display_name="New Student", email="trial@example.test", highest_level="Level 2"
+        )
+        conversation = Conversation(student=student, subject="Trial")
+        message = Message(
+            conversation=conversation,
+            kind="student_email",
+            body="Please book my first trial in Level 2 on 2027-02-11 at 6 pm.",
+            occurred_at=datetime.fromisoformat("2027-02-07T10:00:00+11:00"),
+        )
+        db.add_all([session, message])
+        db.flush()
+        return {
+            "conversation": conversation.id,
+            "source": message.id,
+            "session": session.id,
+            "student": student.id,
+        }
+
+
+def configure_trial(model):
+    model.routing = route("trial_booking", "new_student_enquiry")
+    model.interpret_trial = lambda context: TrialInterpretation(
+        request_summary="Book one trial",
+        missing_details=[],
+        enduring_preferences=[],
+        class_name="Level 2",
+        local_date="2027-02-11",
+        local_time="18:00",
+        location_name=None,
+        accepts_offer=False,
+        request_quote=context["source"]["body"],
+    )
+
+
+def test_trial_approval_adds_only_one_dated_membership(rig, trial_request, db_engine):
+    configure_trial(rig[1])
+    run = start(rig, trial_request)
+    assert run["draft_details"]["action_proposal"]["kind"] == "trial_booking"
+    with Session(db_engine) as db:
+        assert not db.get(ClassSession, trial_request["session"]).students
+    first = review(rig[0], run, "approve")
+    assert first.status_code == 200, first.text
+    repeated = review(rig[0], run, "approve")
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["approved_response_id"] == first.json()["approved_response_id"]
+    with Session(db_engine) as db:
+        assert db.get(ClassSession, trial_request["session"]).students == [trial_request["student"]]
+        assert db.scalars(select(SessionAction)).one().kind == "trial_booking"
+        assert (
+            db.scalar(select(Enrolment).where(Enrolment.student_id == trial_request["student"]))
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Is the Level 2 trial on 2027-02-11 at 6 pm available?",
+        "Please book my Level 2 trial on 2027-02-11 at 6 pm if it's free.",
+        "Please book my Level 2 trial on 2027-02-11 at 6 pm or 7 pm.",
+        "Please book my first trial.\n\n> Level 2 on 2027-02-11 at 6 pm.",
+    ],
+)
+def test_trial_without_single_explicit_consent_has_no_proposal(rig, trial_request, db_engine, body):
+    configure_trial(rig[1])
+    with Session(db_engine) as db, db.begin():
+        db.get(Message, trial_request["source"]).body = body
+    run = start(rig, trial_request)
+    assert not run["draft_details"].get("action_proposal")
+
+
+def test_trial_placement_correction_requires_revision(rig, trial_request, db_engine):
+    configure_trial(rig[1])
+    with Session(db_engine) as db, db.begin():
+        db.get(Student, trial_request["student"]).highest_level = ""
+    first = start(rig, trial_request)
+    assert not first["draft_details"].get("action_proposal")
+    revised = review(
+        rig[0], first, "revise", feedback="Trial placement confirmed: Thursday Level 2"
+    )
+    assert revised.status_code == 200, revised.text
+    run = revised.json()
+    assert run["draft_details"]["action_proposal"]["kind"] == "trial_booking"
+    assert review(rig[0], first, "approve").status_code == 409
+    assert review(rig[0], run, "approve").status_code == 200
+
+
+def test_trial_session_change_invalidates_approval(rig, trial_request, db_engine):
+    configure_trial(rig[1])
+    run = start(rig, trial_request)
+    with Session(db_engine) as db, db.begin():
+        session = db.get(ClassSession, trial_request["session"])
+        session.starts_at += timedelta(minutes=30)
+        session.ends_at += timedelta(minutes=30)
+    assert review(rig[0], run, "approve").status_code == 409
+    with Session(db_engine) as db:
+        assert not db.get(ClassSession, trial_request["session"]).students
+        assert db.scalar(select(SessionAction)) is None
+
+
+def test_trial_and_makeup_compete_for_the_last_place(rig, scenario, trial_request, db_engine):
+    model = rig[1]
+    with Session(db_engine) as db, db.begin():
+        db.get(
+            Message, scenario["source"]
+        ).body = "I will miss my class on 2027-02-08. Could I attend 2027-02-11 instead?"
+    model.draft = lambda context: Draft(
+        body="Thursday selected.",
+        rationale="Verified session.",
+        questions=[],
+        references=["session:" + str(trial_request["session"])],
+        booking_session_id=trial_request["session"],
+    )
+    makeup = start(rig, scenario)
+    assert makeup["draft_details"]["booking_session_id"] == str(trial_request["session"])
+    configure_trial(model)
+    trial = start(rig, trial_request)
+    assert trial["draft_details"]["action_proposal"]["kind"] == "trial_booking"
+    barrier = Barrier(2)
+
+    def approve(run):
+        barrier.wait(timeout=5)
+        return review(rig[0], run, "approve")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(approve, [makeup, trial]))
+    assert sorted(result.status_code for result in results) == [200, 409]
+    winner = next(result.json() for result in results if result.status_code == 200)
+    with Session(db_engine) as db:
+        student = db.get(Conversation, UUID(winner["conversation_id"])).student_id
+        assert db.get(ClassSession, trial_request["session"]).students == [student]
+        assert db.scalar(select(func.count()).select_from(SessionAction)) == int(
+            student == trial_request["student"]
+        )
+
+
+def test_short_acceptance_reuses_the_last_verified_trial_offer(rig, trial_request, db_engine):
+    configure_trial(rig[1])
+    rig[1].interpret_trial = lambda context: TrialInterpretation(
+        request_summary="Accept trial",
+        missing_details=[],
+        enduring_preferences=[],
+        class_name=None,
+        local_date=None,
+        local_time=None,
+        location_name=None,
+        accepts_offer=True,
+        request_quote="Yes, please.",
+    )
+    with Session(db_engine) as db, db.begin():
+        first = db.get(Message, trial_request["source"])
+        first.body = "Is a Level 2 trial available?"
+        target = db.get(ClassSession, trial_request["session"])
+        base = datetime.now(UTC)
+        first.created_at = base - timedelta(minutes=3)
+        reply = Message(
+            conversation_id=first.conversation_id,
+            kind="teacher_response",
+            body=_offer_text(target),
+            created_at=base - timedelta(minutes=2),
+            occurred_at=first.occurred_at + timedelta(hours=1),
+        )
+        db.add(reply)
+        db.flush()
+        db.add(
+            AgentRun(
+                conversation_id=first.conversation_id,
+                source_message_id=first.id,
+                approved_response_id=reply.id,
+                status="approved",
+                policy_snapshot={},
+                draft_details={"trial_offer": _details(target)},
+            )
+        )
+        acceptance = Message(
+            conversation_id=first.conversation_id,
+            kind="student_email",
+            body="Yes, please.",
+            created_at=base - timedelta(minutes=1),
+            occurred_at=first.occurred_at + timedelta(hours=2),
+        )
+        db.add(acceptance)
+        db.flush()
+        request = {**trial_request, "source": acceptance.id}
+    run = start(rig, request)
+    assert run["draft_details"]["action_proposal"]["session"]["id"] == str(trial_request["session"])
+    result = review(rig[0], run, "approve")
+    assert result.status_code == 200, result.text

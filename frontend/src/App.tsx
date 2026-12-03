@@ -1208,9 +1208,12 @@ function ReviewDetail({ id }: { id: string }) {
       }
       setMessage(
         result.status === "approved"
-          ? result.draft_details.booking_session_id
-            ? "Class booked and response saved. No email has been sent."
-            : "Response approved and saved. No email has been sent."
+          ? result.draft_details.action_proposal?.kind === "absence_notice"
+            ? "Absence notice recorded and response saved."
+            : result.draft_details.booking_session_id ||
+                result.draft_details.action_proposal?.kind === "trial_booking"
+              ? "Class booked and response saved. No email has been sent."
+              : "Response approved and saved. No email has been sent."
           : result.status === "failed"
             ? "The run needs attention. Inspect its current state before retrying."
             : result.status === "finalizing"
@@ -1259,7 +1262,9 @@ function ReviewDetail({ id }: { id: string }) {
     ? (run.interpretation.missing_details as string[])
     : [];
   const approved = messages.find((row) => row.id === run.approved_response_id);
+  const classAction = run.draft_details.action_proposal;
   const proposal = run.draft_details.booking_session_id;
+  const actionSession = classAction?.session;
   const booked =
     !!run.approved_response_id &&
     value.sessions.some(
@@ -1601,13 +1606,15 @@ function ReviewDetail({ id }: { id: string }) {
                   setDraft(event.target.value);
                   setDirty(true);
                 }}
-                disabled={busy}
+                disabled={busy || !!classAction}
                 rows={13}
               />
               <small>
-                {draftEditsPending
-                  ? "Your wording edits are saved when you approve. Updating the draft will ask before replacing them."
-                  : "Edit the wording here, or ask the copilot to change it below."}
+                {classAction
+                  ? "This confirmation is tied to the verified session."
+                  : draftEditsPending
+                    ? "Your wording edits are saved when you approve. Updating the draft will ask before replacing them."
+                    : "Edit the wording here, or ask the copilot to change it below."}
               </small>
               <button
                 className="button secondary"
@@ -1623,6 +1630,17 @@ function ReviewDetail({ id }: { id: string }) {
               {run.draft_details.body ||
                 "No draft was produced. The run can be inspected and recovered by the owner."}
             </div>
+          )}
+          {classAction && actionSession && (
+            <BookingProposal
+              kind={classAction.kind}
+              booked={Boolean(run.approved_response_id)}
+              className={actionSession.class_name}
+              startsAt={actionSession.starts_at}
+              timezone={actionSession.timezone}
+              location={actionSession.location_name}
+              sessionUrl={`${base}/timetable?session=${actionSession.id}`}
+            />
           )}
           {(proposal || booked) && (
             <BookingProposal

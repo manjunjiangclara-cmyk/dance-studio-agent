@@ -115,6 +115,8 @@ export function ClassificationPanel({
                     {{
                       information_only: "Information only",
                       makeup_booking: "Makeup booking",
+                      absence_notice: "Record absence notice",
+                      trial_booking: "Trial booking",
                       other_action: "Human action required",
                       unclear: "Needs human clarification",
                     }[routing.action] || "Not recorded"}

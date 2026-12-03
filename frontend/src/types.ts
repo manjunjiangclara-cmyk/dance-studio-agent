@@ -108,6 +108,16 @@ export interface Run extends RecordBase {
     questions?: string[];
     references?: string[];
     booking_session_id?: string | null;
+    action_proposal?: {
+      kind: "absence_notice" | "trial_booking";
+      session: {
+        id: string;
+        class_name: string;
+        starts_at: string;
+        timezone: string;
+        location_name: string;
+      };
+    };
     answers?: EnquiryAnswer[];
     question_resolutions?: QuestionResolution[];
     required_question_ids?: string[];

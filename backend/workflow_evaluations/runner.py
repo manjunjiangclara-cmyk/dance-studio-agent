@@ -23,6 +23,7 @@ from studio_copilot.persistence.models import (
     Conversation,
     Enrolment,
     Message,
+    SessionAction,
     SessionAttendance,
     Student,
 )
@@ -108,6 +109,10 @@ def database_snapshot(engine) -> dict:
             "attendance": sorted(
                 (str(row.session_id), str(row.student_id), row.status, row.level_at_attendance)
                 for row in db.scalars(select(SessionAttendance))
+            ),
+            "session_actions": sorted(
+                (str(row.session_id), str(row.student_id), row.kind, str(row.source_message_id))
+                for row in db.scalars(select(SessionAction))
             ),
             "responses": {
                 str(m.id): m.body
@@ -285,7 +290,12 @@ def grade_run(run: dict, expectation, fixture: dict) -> list[dict]:
     proposal = fixture["sessions"].get(expectation.proposal)
     if expectation.proposal != "none":
         check("expected_session_exists", proposal is not None, True)
-    check("booking_proposal", draft.get("booking_session_id"), proposal)
+    action_proposal = draft.get("action_proposal") or {}
+    if expectation.action_proposal == "trial_booking":
+        check("booking_proposal", action_proposal.get("session", {}).get("id"), proposal)
+    else:
+        check("booking_proposal", draft.get("booking_session_id"), proposal)
+    check("session_action_proposal", action_proposal.get("kind"), expectation.action_proposal)
     evidence = run.get("evidence", [])
     verifications = [
         e.get("result", {}) for e in evidence if e.get("tool") == "verify_makeup_request"
@@ -862,6 +872,15 @@ def _exercise_review(
     with Session(engine) as db:
         student_id = str(db.get(Conversation, UUID(run["conversation_id"])).student_id)
         student = db.get(Student, UUID(student_id))
+        if step.expect.action_proposal:
+            recorded = db.scalar(
+                select(SessionAction).where(SessionAction.approved_run_id == UUID(run["id"]))
+            )
+            check(
+                "approved_session_action",
+                recorded.kind if recorded else None,
+                step.expect.action_proposal,
+            )
         check(
             "approval_memory_saved",
             bool(student.context.get("_agent_memory", {}).get("approved_responses")),

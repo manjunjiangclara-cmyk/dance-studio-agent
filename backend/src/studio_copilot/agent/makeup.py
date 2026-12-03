@@ -21,6 +21,7 @@ from studio_copilot.persistence.models import (
     Conversation,
     Enrolment,
     Message,
+    SessionAction,
     SessionAttendance,
     Student,
     StudioClass,
@@ -167,6 +168,32 @@ def _notice_matches(notice, source, day, followups):
     )
 
 
+def registered_notice_matches(db, notice, source, session):
+    if notice.conversation_id != source.conversation_id or not reports_absence(notice, session):
+        return False
+    if notice.id == source.id:
+        return True
+    day = session.starts_at.astimezone(ZoneInfo(session.regular_class.location.timezone)).date()
+    return all(
+        message.created_at <= source.created_at
+        and (
+            _makeup_date_change(message.body, day)
+            or reports_absence(message, session)
+            or (
+                message.id == source.id
+                and re.fullmatch(
+                    r"\s*(?:(?:can|could|would) (?:i|you)|please)\s+"
+                    r"(?:make (?:it|up)\s*(?:up)?|book (?:me )?(?:a |my )?makeup)"
+                    r"(?:\s+(?:for|on|in|at)\s+[^!?\n]{1,100})?[.!?]?\s*",
+                    message.body,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        for message in _notice_followups(db, notice)
+    )
+
+
 def _existing_makeup(db: Session, student_id: UUID, missed_id: UUID) -> ClassSession | None:
     approved = db.scalars(
         select(AgentRun)
@@ -291,6 +318,20 @@ class WorkspaceMakeupReader:
     def session(self, session_id):
         return require(self.db, ClassSession, session_id)
 
+    def registered_notice(self, session, source):
+        if session is None:
+            return None
+        record = approved_absence(self.db, self.student_id, session.id)
+        notice = self.notice(record.source_message_id) if record else None
+        if (
+            notice
+            and notice.occurred_at == record.received_at
+            and _notice_digest(notice) == record.source_digest
+            and registered_notice_matches(self.db, notice, source, session)
+        ):
+            return notice
+        return None
+
     def existing_makeup(self, student_id, missed_id):
         return _existing_makeup(self.db, student_id, missed_id)
 
@@ -321,6 +362,54 @@ class WorkspaceMakeupReader:
 
     def overlaps(self, student_id, session):
         return overlapping_session(self.db, student_id, session)
+
+
+def match_original_session(reader, student_id, day, enrolments, parsed):
+    if day is None:
+        return None, "Confirm the missed class and its date."
+    active_classes = {item["class_id"] for item in enrolments}
+    matches = [
+        session
+        for session in reader.sessions_on(student_id, day)
+        if str(session.class_id) in active_classes
+        and session.starts_at.astimezone(ZoneInfo(session.regular_class.location.timezone)).date()
+        == day
+    ]
+    if len(matches) != 1:
+        return None, "The missed class/date must match one enrolled session in your student list."
+    if parsed.get("absence_class_id") and str(matches[0].class_id) != str(
+        parsed["absence_class_id"]
+    ):
+        return None, "The selected class does not match the missed session."
+    return matches[0], None
+
+
+def approved_absence(db, student_id, session_id):
+    return db.scalar(
+        select(SessionAction).where(
+            SessionAction.student_id == student_id,
+            SessionAction.session_id == session_id,
+            SessionAction.kind == "absence_notice",
+        )
+    )
+
+
+def reports_absence(notice, session):
+    zone = ZoneInfo(session.regular_class.location.timezone)
+    day = session.starts_at.astimezone(zone).date()
+    if _explicit_absence_notice(notice, day):
+        return True
+    received = notice.occurred_at.astimezone(zone).date()
+    weekday = day.strftime("%A")
+    statement = (
+        r"(?:sorry[,]?\s+)?(?:i\s+(?:will miss|cannot attend|can't attend|can't come|"
+        r"won't be able to attend|won't be able to make))"
+        rf"\s+(?:(?:my |the )?class (?:this |on )?|this )?{weekday}[.!]?"
+    )
+    return (
+        0 <= (day - received).days < 7
+        and re.fullmatch(statement, notice.body.strip(), re.IGNORECASE) is not None
+    )
 
 
 def gather_makeup(engine, state: dict) -> dict:
@@ -358,36 +447,22 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
         "references": [],
     }
     issues = verification["issues"]
-    enrolments = []
-    if absence_date is None:
-        issues.append("Confirm the missed class and its date.")
-    else:
-        enrolments = tool("get_enrolments", {"on_date": absence_date.isoformat()})["items"]
-    active_classes = {e["class_id"] for e in enrolments}
-    matches = []
-    if absence_date is not None:
-        sessions = reader.sessions_on(student_id, absence_date)
-        for session in sessions:
-            zone = ZoneInfo(session.regular_class.location.timezone)
-            if (
-                session.starts_at.astimezone(zone).date() == absence_date
-                and str(session.class_id) in active_classes
-            ):
-                matches.append(session)
-        if len(matches) != 1:
-            issues.append(
-                "The missed class/date must match one enrolled session in your student list."
-            )
-        elif parsed.get("absence_class_id") and str(matches[0].class_id) != str(
-            parsed["absence_class_id"]
-        ):
-            issues.append("The selected class does not match the missed session.")
-    missed = matches[0] if len(matches) == 1 else None
+    enrolments = (
+        tool("get_enrolments", {"on_date": absence_date.isoformat()})["items"]
+        if absence_date is not None
+        else []
+    )
+    missed, issue = match_original_session(reader, student_id, absence_date, enrolments, parsed)
+    if issue:
+        issues.append(issue)
     try:
         notice_id = UUID(str(parsed.get("absence_message_id")))
     except (TypeError, ValueError):
         notice_id = None
-    notice = reader.notice(notice_id) if notice_id else None
+    registered = (
+        reader.registered_notice(missed, source) if hasattr(reader, "registered_notice") else None
+    )
+    notice = registered or (reader.notice(notice_id) if notice_id else None)
     visible_ids = {
         m["id"] for m in context.get("history", []) if m.get("kind") == "student_email"
     } | {str(source_id)}
@@ -401,8 +476,10 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
         or notice.created_at > source.created_at
     ):
         issues.append("Confirm the student email that reported this absence.")
-    elif missed is not None and not _notice_matches(
-        notice, source, absence_date, reader.notice_followups(notice)
+    elif (
+        missed is not None
+        and registered is None
+        and not _notice_matches(notice, source, absence_date, reader.notice_followups(notice))
     ):
         issues.append("Staff must confirm that the selected email reports this absence.")
     elif missed is not None:
@@ -448,6 +525,7 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
             absence_date=absence_date.isoformat(),
             missed_session=_snapshot(missed),
             notice_digest=_notice_digest(notice),
+            registered_notice=registered is not None,
             references=[
                 "session:" + str(missed.id),
                 "enrolment:" + enrolment["id"],
@@ -760,6 +838,17 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
     source = require(db, Message, run.source_message_id)
     conversation = require(db, Conversation, run.conversation_id)
     day = _date(verified.get("absence_date"))
+    if verified.get("registered_notice"):
+        record = approved_absence(db, conversation.student_id, missed.id)
+        provenance_valid = bool(
+            record
+            and record.source_message_id == notice.id
+            and record.received_at == notice.occurred_at
+            and record.source_digest == _notice_digest(notice)
+            and registered_notice_matches(db, notice, source, missed)
+        )
+    else:
+        provenance_valid = _notice_context_unambiguous(db, notice, source, day) if day else False
     if (
         day is None
         or enrolment.student_id != conversation.student_id
@@ -775,7 +864,7 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
         or notice.occurred_at > source.occurred_at
         or notice.created_at > source.created_at
         or _notice_digest(notice) != verified.get("notice_digest")
-        or not _notice_context_unambiguous(db, notice, source, day)
+        or not provenance_valid
     ):
         conflict(
             "The missed-session or absence records changed. Request a new draft before booking."

@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import "./booking-proposal.css";
 export function BookingProposal({
   booked,
+  kind = "makeup_booking",
   className,
   startsAt,
   timezone = "Australia/Melbourne",
@@ -10,12 +11,28 @@ export function BookingProposal({
   sessionUrl,
 }: {
   booked: boolean;
+  kind?: "absence_notice" | "trial_booking" | "makeup_booking";
   className: string;
   startsAt?: string;
   timezone?: string;
   location?: string;
   sessionUrl?: string;
 }) {
+  const absence = kind === "absence_notice";
+  const headings = {
+    absence_notice: {
+      pending: "Proposed absence notice",
+      confirmed: "Absence notice recorded",
+    },
+    trial_booking: {
+      pending: "Proposed trial booking",
+      confirmed: "Trial booking confirmed",
+    },
+    makeup_booking: {
+      pending: "Proposed class booking",
+      confirmed: "Booking confirmed",
+    },
+  };
   const date = startsAt
     ? new Intl.DateTimeFormat("en-AU", {
         dateStyle: "full",
@@ -36,11 +53,11 @@ export function BookingProposal({
     >
       <header>
         <h3 id="booking-proposal-heading">
-          {booked ? "Booking confirmed" : "Proposed class booking"}
+          {headings[kind][booked ? "confirmed" : "pending"]}
         </h3>
         <span className="booking-proposal-badge">
           {booked ? <Check size={14} /> : <Clock size={14} />}{" "}
-          {booked ? "Confirmed" : "Awaiting approval"}
+          {booked ? (absence ? "Recorded" : "Confirmed") : "Awaiting approval"}
         </span>
       </header>
       <h4 className="booking-proposal-class">{className}</h4>
@@ -69,10 +86,13 @@ export function BookingProposal({
       </dl>
       {!booked && (
         <div className="booking-proposal-note">
-          <strong>No place reserved yet</strong>
+          <strong>
+            {absence ? "Record the notice" : "No place reserved yet"}
+          </strong>
           <p>
-            Approval books this exact session after a fresh capacity check. Ask
-            for a revision to change the session.
+            {absence
+              ? "Approval records the student's notice for this session."
+              : "Approval books this exact session after a fresh capacity check. Ask for a revision to change the session."}
           </p>
         </div>
       )}

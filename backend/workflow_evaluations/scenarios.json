@@ -1,5 +1,42 @@
 [
   {
+    "id": "standalone_absence_notice",
+    "description": "The teacher registers a standalone notice without changing the class roster.",
+    "emails": [
+      {
+        "body": "I will miss my class on {absence_date}.",
+        "expect": {"flow": "absence_notice", "intents": ["absence"], "action_proposal": "absence_notice"}
+      }
+    ],
+    "review": "approve_twice",
+    "rubric": ["The response acknowledges the correct class without promising a makeup."],
+    "setup": {
+      "student": {"highest_level": "Level 2"},
+      "enrolments": [{"class_key": "monday_level_2", "status": "active"}],
+      "session_rosters": {"absence": ["student"], "thursday": [], "saturday": []}
+    }
+  },
+  {
+    "id": "first_class_trial_booking",
+    "description": "Teacher approval books the one exact trial requested by a first-time sender.",
+    "sender": "new",
+    "emails": [
+      {
+        "body": "Please book my first trial in Level 1 on {thursday_date} at 6 pm.",
+        "expect": {"flow": "trial_booking", "intents": ["new_student_enquiry"], "action_proposal": "trial_booking", "proposal": "thursday"}
+      }
+    ],
+    "review": "approve_twice",
+    "rubric": ["The response confirms only the selected dated trial."],
+    "setup": {
+      "student": {"highest_level": "Level 2"},
+      "enrolments": [],
+      "attended_level": null,
+      "thursday_level": "Level 1",
+      "session_rosters": {"absence": [], "thursday": [], "saturday": []}
+    }
+  },
+  {
     "id": "makeup_approval",
     "description": "Clear makeup request; repeated approval books exactly once.",
     "emails": [
