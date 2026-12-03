@@ -1209,7 +1209,9 @@ function ReviewDetail({ id }: { id: string }) {
       setMessage(
         result.status === "approved"
           ? result.draft_details.action_proposal?.kind === "absence_notice"
-            ? "Absence notice recorded and response saved."
+            ? result.draft_details.action_proposal.releases_seat
+              ? "Booking cancelled and response saved."
+              : "Absence notice recorded and response saved."
             : result.draft_details.booking_session_id ||
                 result.draft_details.action_proposal?.kind === "trial_booking"
               ? "Class booked and response saved. No email has been sent."
@@ -1634,6 +1636,7 @@ function ReviewDetail({ id }: { id: string }) {
           {classAction && actionSession && (
             <BookingProposal
               kind={classAction.kind}
+              releasesSeat={classAction.releases_seat}
               booked={Boolean(run.approved_response_id)}
               className={actionSession.class_name}
               startsAt={actionSession.starts_at}
@@ -1725,7 +1728,9 @@ function ReviewDetail({ id }: { id: string }) {
                 {busy
                   ? "Processing…"
                   : classAction?.kind === "absence_notice"
-                    ? "Approve and record absence"
+                    ? classAction.releases_seat
+                      ? "Approve and cancel booking"
+                      : "Approve and record absence"
                     : classAction?.kind === "trial_booking"
                       ? "Approve and book trial"
                       : proposal
@@ -1734,7 +1739,9 @@ function ReviewDetail({ id }: { id: string }) {
               </button>
               <p className="muted footnote">
                 {classAction?.kind === "absence_notice"
-                  ? "Records the absence notice and saves your response together."
+                  ? classAction.releases_seat
+                    ? "Releases this student's place, records the notice, and saves your response."
+                    : "Records the absence notice and saves your response together."
                   : classAction?.kind === "trial_booking" || proposal
                     ? "Books the proposed session and saves your response together. No email is sent."
                     : "Saves your response. No booking is proposed and no email is sent."}

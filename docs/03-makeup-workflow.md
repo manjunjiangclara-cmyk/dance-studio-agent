@@ -32,8 +32,14 @@ flowchart TD
     E -->|Verified action draft or clarification| F
     F -->|Feedback, teacher answer, or Confirm later| V[Reload thread and reinterpret with teacher decisions]
     V --> D
-    F -->|Approve after required teacher decisions| G[Store response and recheck any action before recording a notice or booking]
-    G --> H[Reconcile and save teacher-reviewed memory]
+    F -->|Approve after required teacher decisions| G[Recheck the approved action and save the response]
+    G -->|Absence for future session| G1["Cancel the student's dated booking and record the released place"]
+    G -->|Historical absence notice| G2[Record the notice]
+    G -->|Trial or makeup approval| G3[Book the student into the verified session]
+    G -->|Reply only| H
+    G1 --> H[Reconcile and save teacher-reviewed memory]
+    G2 --> H
+    G3 --> H
     H --> J[Approved response saved; no email sent]
     F -.->|Reject outside graph| I[Close run and remove graph checkpoints]
     R -.->|Model context limit| M[Flag the thread for manual review]
@@ -70,7 +76,7 @@ The second update happens after approval. The final edited teacher response is s
 
 `Student.ai_summary` is a readable rendering of source-linked structured memory in `context._agent_memory`. Student statements and teacher-reviewed information are labelled separately. Other context keys survive automatic updates. Staff PATCH of the whole context still replaces it; clients should preserve `_agent_memory` unless deliberately correcting it. Memory cannot change highest level or enrolments.
 
-Teacher approval stores the final response and atomically records a verified absence notice or books a validated session when the draft includes an action proposal. It does not send the response or establish student acceptance. No send operation exists. Rejection stores no reason, rejection event, or conversation message; the run becomes neutrally `closed`, its draft remains as an unsent draft, and its checkpoints are deleted. Student-stated memory remains.
+Teacher approval stores the final response and atomically records a verified absence notice, releases a future seat when the proposal calls for it, or books a validated session when the draft includes an action proposal. It does not send the response or establish student acceptance. No send operation exists. Rejection stores no reason, rejection event, or conversation message; the run becomes neutrally `closed`, its draft remains as an unsent draft, and its checkpoints are deleted. Student-stated memory remains.
 
 ## Bounds and policies
 
@@ -109,7 +115,7 @@ An original absence notice can support multiple clear makeup date changes. Confl
 
 ## Standalone absence and first trial
 
-A standalone absence notice matches a dated roster entry and active enrolment. Approval records the source email and receipt time. Attendance and capacity stay as recorded. A later makeup request can use that original notice through the existing timing and attendance rules.
+A standalone absence notice matches a dated roster entry and active enrolment. Approval for a future session cancels that student's single dated booking, frees the place and records the source email and receipt time. Notices for sessions that already started are recorded for the teacher. The term enrolment and attendance history are preserved. A later request to book a different session as makeup can use the approved release to prove the student originally held the place, provided the original notice and session schedule still match. A release can support a makeup after the class has ended. Recorded attendance and subsequent roster changes still apply.
 
 A trial needs one explicitly requested class and time, or an unconditional acceptance of the latest verified offer in the same thread. The teacher can confirm suitability by entering `Trial placement confirmed: <exact class name>` in draft revision feedback. The selected class needs confirmation when its level cannot be validated from the configured level order and the student profile, or when it has prerequisites. Valid trial and makeup proposals share the roster lock and final capacity check. Trial approval adds membership for the dated session only. Once a first trial is recorded, later requests to change it go to the teacher.
 

@@ -110,6 +110,7 @@ export interface Run extends RecordBase {
     booking_session_id?: string | null;
     action_proposal?: {
       kind: "absence_notice" | "trial_booking";
+      releases_seat?: boolean;
       session: {
         id: string;
         class_name: string;

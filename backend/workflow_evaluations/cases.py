@@ -25,6 +25,7 @@ class Expectation(BaseModel):
     missing_details: bool | None = None
     proposal: Literal["thursday", "saturday", "none"] = "none"
     action_proposal: Literal["absence_notice", "trial_booking"] | None = None
+    releases_seat: bool | None = None
     required_tools: list[
         Literal[
             "get_timetable",
@@ -50,6 +51,7 @@ class Expectation(BaseModel):
         Literal[
             "full",
             "already_in_session",
+            "original_session",
             "past",
             "above_attended_level",
             "unknown_level",

@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from studio_copilot.agent import makeup, session_actions
 from studio_copilot.agent.contracts import Draft, Routing, TrialInterpretation
 from studio_copilot.agent.session_actions import _details, _offer_text
 from studio_copilot.persistence.models import (
@@ -38,16 +39,24 @@ def route(kind, intent):
     )
 
 
-def test_absence_is_recorded_once_and_reused_for_makeup(rig, scenario, db_engine):
+def test_absence_releases_one_place_and_supports_makeup_after_class(
+    rig, scenario, db_engine, trial_request, monkeypatch
+):
     model = rig[1]
     model.routing = route("absence_notice", "absence")
     with Session(db_engine) as db, db.begin():
         source = db.get(Message, scenario["source"])
         source.body = "I can't come this Monday."
+        db.get(ClassSession, scenario["session"]).capacity = 1
+        enrolment_id = db.scalar(
+            select(Enrolment.id).where(Enrolment.student_id == scenario["student"])
+        )
         attendance_count = db.scalar(select(func.count()).select_from(SessionAttendance))
     run = start(rig, scenario)
     assert run["draft_details"]["action_proposal"]["kind"] == "absence_notice"
+    assert run["draft_details"]["action_proposal"]["releases_seat"] is True
     with Session(db_engine) as db:
+        assert db.get(ClassSession, scenario["session"]).students == [scenario["student"]]
         assert db.scalar(select(SessionAction)) is None
     result = review(rig[0], run, "approve")
     assert result.status_code == 200, result.text
@@ -58,18 +67,34 @@ def test_absence_is_recorded_once_and_reused_for_makeup(rig, scenario, db_engine
         record = db.scalars(select(SessionAction)).one()
         assert record.source_message_id == scenario["source"]
         assert record.received_at == db.get(Message, scenario["source"]).occurred_at
-        assert db.get(ClassSession, scenario["session"]).students == [scenario["student"]]
+        assert record.released_roster_seat
+        assert db.get(ClassSession, scenario["session"]).students == []
+        assert db.get(Enrolment, enrolment_id).status == "active"
         assert db.scalar(select(func.count()).select_from(SessionAttendance)) == attendance_count
         followup = Message(
             conversation_id=scenario["conversation"],
             kind="student_email",
             body="Could I make it up on Thursday?",
-            occurred_at=record.received_at + timedelta(hours=2),
+            occurred_at=datetime.fromisoformat("2027-02-09T10:00:00+11:00"),
         )
         db.add(followup)
         db.flush()
         next_scenario = {**scenario, "source": followup.id}
+
+    class AfterOriginalClass(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat("2027-02-09T10:00:00+11:00").astimezone(tz)
+
+    monkeypatch.setattr(makeup, "datetime", AfterOriginalClass)
     model.routing = None
+    model.draft = lambda context: Draft(
+        body="Verified makeup.",
+        rationale="Verified session.",
+        questions=[],
+        references=["session:" + str(trial_request["session"])],
+        booking_session_id=trial_request["session"],
+    )
     followup_run = start(rig, next_scenario)
     verified = next(
         item["result"]
@@ -78,7 +103,15 @@ def test_absence_is_recorded_once_and_reused_for_makeup(rig, scenario, db_engine
     )
     assert verified["verified"]
     assert verified["registered_notice"]
+    assert verified["released_roster_seat"]
+    assert verified["attendance_status"] == "unknown"
     assert verified["absence_message_id"] == str(scenario["source"])
+    assert followup_run["draft_details"]["booking_session_id"] == str(trial_request["session"])
+    approved = review(rig[0], followup_run, "approve")
+    assert approved.status_code == 200, approved.text
+    with Session(db_engine) as db:
+        assert db.get(ClassSession, trial_request["session"]).students == [scenario["student"]]
+        assert db.get(ClassSession, scenario["session"]).students == []
 
 
 def test_late_notice_records_the_notification(rig, scenario, db_engine):
@@ -88,13 +121,15 @@ def test_late_notice_records_the_notification(rig, scenario, db_engine):
         source.body = "I missed my class on 2027-02-08."
         source.occurred_at = db.get(ClassSession, scenario["session"]).ends_at + timedelta(hours=1)
     run = start(rig, scenario)
+    assert run["draft_details"]["action_proposal"]["releases_seat"] is False
     result = review(rig[0], run, "approve")
     assert result.status_code == 200, result.text
     with Session(db_engine) as db:
-        assert (
-            db.scalars(select(SessionAction)).one().received_at
-            > db.get(ClassSession, scenario["session"]).starts_at
-        )
+        record = db.scalars(select(SessionAction)).one()
+        original = db.get(ClassSession, scenario["session"])
+        assert record.received_at > original.starts_at
+        assert not record.released_roster_seat
+        assert original.students == [scenario["student"]]
 
 
 @pytest.fixture
@@ -412,3 +447,124 @@ def test_registered_notice_cannot_book_the_wrong_requested_time(
         "session_id": str(trial_request["session"]),
         "reason": "requested_date_mismatch",
     } in validated["excluded"]
+
+
+def test_cancellation_draft_stale_after_the_class_starts(rig, scenario, db_engine, monkeypatch):
+    rig[1].routing = route("absence_notice", "absence")
+    with Session(db_engine) as db, db.begin():
+        db.get(Message, scenario["source"]).body = "I can't come this Monday."
+    run = start(rig, scenario)
+    assert run["draft_details"]["action_proposal"]["releases_seat"]
+
+    class AtClassStart(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat("2027-02-08T18:00:00+11:00").astimezone(tz)
+
+    monkeypatch.setattr(session_actions, "datetime", AtClassStart)
+    assert review(rig[0], run, "approve").status_code == 409
+    with Session(db_engine) as db:
+        assert db.get(ClassSession, scenario["session"]).students == [scenario["student"]]
+        assert db.scalar(select(SessionAction)) is None
+    revised = review(rig[0], run, "revise", regenerate=True)
+    assert revised.status_code == 200, revised.text
+    assert not revised.json()["draft_details"]["action_proposal"]["releases_seat"]
+
+
+def test_new_trial_can_book_the_released_place(rig, scenario, trial_request, db_engine):
+    model = rig[1]
+    with Session(db_engine) as db, db.begin():
+        db.get(ClassSession, scenario["session"]).capacity = 1
+        db.get(Message, scenario["source"]).body = "Please cancel my Level 2 booking on 2027-02-08."
+        db.get(
+            Message, trial_request["source"]
+        ).body = "Please book a Level 2 trial on 2027-02-08 at 6 pm."
+    configure_trial(model)
+    extract = model.interpret_trial
+    model.interpret_trial = lambda context: extract(context).model_copy(
+        update={"local_date": "2027-02-08"}
+    )
+    full = start(rig, trial_request)
+    assert "no remaining capacity" in full["draft_details"]["rationale"]
+    assert not full["draft_details"].get("action_proposal")
+
+    model.routing = route("absence_notice", "absence")
+    cancellation = start(rig, scenario)
+    assert review(rig[0], cancellation, "approve").status_code == 200
+
+    regenerated = review(rig[0], full, "revise", regenerate=True)
+    assert regenerated.status_code == 200, regenerated.text
+    revised = regenerated.json()
+    assert revised["draft_details"]["action_proposal"]["session"]["id"] == str(scenario["session"])
+    approved = review(rig[0], revised, "approve")
+    assert approved.status_code == 200, approved.text
+    with Session(db_engine) as db:
+        assert db.get(ClassSession, scenario["session"]).students == [trial_request["student"]]
+
+
+def test_repeat_notice_does_not_release_a_manually_restored_place(rig, scenario, db_engine):
+    rig[1].routing = route("absence_notice", "absence")
+    with Session(db_engine) as db, db.begin():
+        db.get(Message, scenario["source"]).body = "I can't come this Monday."
+    run = start(rig, scenario)
+    assert review(rig[0], run, "approve").status_code == 200
+    with Session(db_engine) as db, db.begin():
+        db.get(ClassSession, scenario["session"]).students = [scenario["student"]]
+        source = db.get(Message, scenario["source"])
+        repeat = Message(
+            conversation_id=source.conversation_id,
+            kind="student_email",
+            body=source.body,
+            occurred_at=source.occurred_at + timedelta(hours=1),
+        )
+        db.add(repeat)
+        db.flush()
+        request = {**scenario, "source": repeat.id}
+    current = start(rig, request)
+    assert not current["draft_details"].get("action_proposal")
+    approved = review(rig[0], current, "approve")
+    assert approved.status_code == 200, approved.text
+    with Session(db_engine) as db:
+        assert db.get(ClassSession, scenario["session"]).students == [scenario["student"]]
+        assert len(db.scalars(select(SessionAction)).all()) == 1
+
+
+def test_cancelled_session_is_not_a_makeup_candidate_for_itself(rig, scenario, db_engine):
+    model = rig[1]
+    model.routing = route("absence_notice", "absence")
+    with Session(db_engine) as db, db.begin():
+        db.get(Message, scenario["source"]).body = "I can't come this Monday."
+    cancellation = start(rig, scenario)
+    assert review(rig[0], cancellation, "approve").status_code == 200
+    with Session(db_engine) as db, db.begin():
+        source = db.get(Message, scenario["source"])
+        followup = Message(
+            conversation_id=source.conversation_id,
+            kind="student_email",
+            body="Could I make it up on Monday?",
+            occurred_at=source.occurred_at + timedelta(hours=1),
+        )
+        db.add(followup)
+        db.flush()
+        request = {**scenario, "source": followup.id}
+
+    model.routing = None
+    extract = model.interpret_makeup
+    model.interpret_makeup = lambda context: extract(context).model_copy(
+        update={"preferred_date": "2027-02-08", "preferred_weekday": "Monday"}
+    )
+    model.draft = lambda context: Draft(
+        body="Proposed makeup.",
+        rationale="Scripted proposal.",
+        questions=[],
+        references=["session:" + str(scenario["session"])],
+        booking_session_id=scenario["session"],
+    )
+    run = start(rig, request)
+    assert run["draft_details"]["booking_session_id"] is None
+    validation = next(
+        item["result"] for item in run["evidence"] if item["tool"] == "validate_makeup_candidates"
+    )
+    assert {"session_id": str(scenario["session"]), "reason": "original_session"} in validation[
+        "excluded"
+    ]

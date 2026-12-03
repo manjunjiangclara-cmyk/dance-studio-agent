@@ -347,6 +347,9 @@ def gather_action(engine, state):
             result["placement_feedback"] = state.get("feedback", "")
         if flow == "absence_notice" and session and not issue:
             result["already_recorded"] = approved_absence(db, student_id, session.id) is not None
+            result["releases_seat"] = not result["already_recorded"] and _absence_is_future(
+                session, source, now
+            )
     return {
         "evidence": [{"tool": "verify_session_action", "arguments": {}, "result": result}],
         "warnings": [issue] if issue else [],
@@ -354,15 +357,26 @@ def gather_action(engine, state):
     }
 
 
-def _action_body(kind, details, name):
+def _absence_is_future(session, source, now):
+    return session.starts_at > max(now, source.occurred_at)
+
+
+def _action_proposal(result):
+    proposal = {"kind": result.get("kind"), "session": result.get("session")}
+    if "releases_seat" in result:
+        proposal["releases_seat"] = result["releases_seat"]
+    return proposal
+
+
+def _action_body(kind, details, name, *, releases_seat=False):
     start = datetime.fromisoformat(details["starts_at"]).astimezone(ZoneInfo(details["timezone"]))
     labels = details["class_name"], details["location_name"], start
     if kind == "trial_booking":
         return confirmation_body(*labels, name)
     description = session_description(*labels)
+    action = "cancelled your booking" if releases_seat else "recorded your absence notice"
     return (
-        f"{student_greeting(name)}\n\n"
-        f"Thanks for letting me know. I've recorded your absence notice for {description}."
+        f"{student_greeting(name)}\n\nThanks for letting me know. I've {action} for {description}."
     )
 
 
@@ -392,13 +406,13 @@ def action_draft(state):
             review_concerns=[issue] if result.get("needs_placement") else [],
         ).model_dump(mode="json")
     draft = Draft(
-        body=_action_body(flow, session, name),
+        body=_action_body(flow, session, name, releases_seat=result.get("releases_seat", False)),
         rationale="The class and source request were verified against studio records.",
         questions=[],
         references=result["references"],
     ).model_dump(mode="json")
     if not result.get("already_recorded"):
-        draft["action_proposal"] = {"kind": flow, "session": session}
+        draft["action_proposal"] = _action_proposal(result)
     return draft
 
 
@@ -437,7 +451,8 @@ def trial_offer(engine, state, draft):
 def commit_action(db, run, proposal, body):
     verified = evidence_result(run.evidence, "verify_session_action")
     kind = run.interpretation.get("flow")
-    expected = {"kind": kind, "session": verified.get("session")}
+    expected = _action_proposal(verified)
+    releases_seat = expected.get("releases_seat", False)
     if (
         kind not in ACTION_FLOWS
         or verified.get("kind") != kind
@@ -466,7 +481,7 @@ def commit_action(db, run, proposal, body):
     session = require(db, ClassSession, session_id, lock=True)
     require(db, Location, cls.location_id, lock=True)
     if _details(session) != proposal["session"] or body != _action_body(
-        kind, proposal["session"], student.display_name
+        kind, proposal["session"], student.display_name, releases_seat=releases_seat
     ):
         conflict("The session or confirmation changed. Regenerate the draft before approval.")
     if kind == "absence_notice":
@@ -479,7 +494,11 @@ def commit_action(db, run, proposal, body):
                 "The original class or enrolment changed. Regenerate the draft before approval."
             )
         if approved_absence(db, student.id, session.id):
-            return
+            conflict("An absence notice is already recorded. Regenerate the draft before approval.")
+        if releases_seat != _absence_is_future(session, source, datetime.now(UTC)):
+            conflict("The cancellation no longer matches this session. Regenerate the draft.")
+        if releases_seat:
+            session.students.remove(student.id)
     else:
         if _prior_trial(db, student.id):
             conflict("A first trial is already recorded. Ask the teacher to review any changes.")
@@ -504,5 +523,6 @@ def commit_action(db, run, proposal, body):
             approved_run_id=run.id,
             received_at=source.occurred_at,
             source_digest=_notice_digest(source),
+            released_roster_seat=releases_seat,
         )
     )

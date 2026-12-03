@@ -2338,11 +2338,11 @@
   },
   {
     "id": "standalone_absence_notice",
-    "description": "The teacher registers a standalone notice without changing the class roster.",
+    "description": "The teacher registers a standalone notice and releases the original dated seat.",
     "emails": [
       {
         "body": "I will miss my class on {absence_date}.",
-        "expect": {"flow": "absence_notice", "intents": ["absence"], "action_proposal": "absence_notice"}
+        "expect": {"flow": "absence_notice", "intents": ["absence"], "action_proposal": "absence_notice", "releases_seat": true}
       }
     ],
     "review": "approve_twice",

@@ -596,19 +596,29 @@ for (const action of [
     proposal: "Proposed absence notice",
     approve: "Approve and record absence",
     confirmed: "Absence notice recorded",
+    releasesSeat: false,
+  },
+  {
+    kind: "absence_notice",
+    proposal: "Proposed booking cancellation",
+    approve: "Approve and cancel booking",
+    confirmed: "Booking cancelled",
+    releasesSeat: true,
   },
   {
     kind: "trial_booking",
     proposal: "Proposed trial booking",
     approve: "Approve and book trial",
     confirmed: "Trial booking confirmed",
+    releasesSeat: false,
   },
 ] as const) {
-  test(`owner can review and approve ${action.kind}`, async ({ page }) => {
+  test(`owner can review and approve ${action.proposal}`, async ({ page }) => {
     const mock = await mockWorkspace(page, {
       approval: true,
       classAction: {
         kind: action.kind,
+        releases_seat: action.releasesSeat,
         session: {
           id: session.id,
           class_name: "Saturday Level 2",

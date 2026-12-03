@@ -138,8 +138,9 @@ needs_clarification=true. Do not guess. A missing date alone does not make a cle
 The flow-specific interpreter resolves details. A summary is not a claim of completed action.
 Classify the requested business action independently of intent and whether the sender is new.
 action=information_only for information/advice, makeup options or policy questions.
-action=absence_notice when the latest student message simply reports an absence, without a request
-to arrange a replacement or an independent question/action. Use the absence intent alone.
+action=absence_notice when the latest student message reports an absence or asks to cancel
+a single dated booking, without a replacement request or independent question/action.
+Use the absence intent alone.
 action=trial_booking when the student unconditionally asks to reserve one trial or first one-off
 class, or clearly accepts a single prior offer in this thread. Use new_student_enquiry alone.
 Trial availability/questions alone are information_only; term enrolment, independent mixed

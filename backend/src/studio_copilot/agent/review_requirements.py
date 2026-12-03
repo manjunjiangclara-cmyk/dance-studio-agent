@@ -55,6 +55,7 @@ def review_requirements(
                         "full",
                         "overlapping_session",
                         "already_in_session",
+                        "original_session",
                         "requested_class_mismatch",
                         "requested_date_mismatch",
                         "requested_time_mismatch",
