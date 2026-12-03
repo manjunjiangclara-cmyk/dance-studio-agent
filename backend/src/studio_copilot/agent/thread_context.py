@@ -10,12 +10,12 @@ from studio_copilot.documents.chunking.tokenizer import Tokenizer, default_cache
 BODY_BUDGET = 6000
 SUMMARY_BUDGET = 900
 EXCERPT_BUDGET = 150
+MAX_ABSENCE_ORIGINALS = 3
 
 DEVICE_FOOTER = re.compile(r"^Sent from my (?:iPhone|iPad|Android)[.!]?$", re.I | re.M)
 QUOTE_HEADER = re.compile(r"^On .+ wrote:$|^-{2,}\s*Original Message\s*-{2,}$", re.I)
 CHOICE_REQUEST = re.compile(
-    r"\b(?:take|choose|select|pick|prefer|go with|can do|book|works|from your"
-    r"|offered|mentioned|please)\b"
+    r"\b(?:take|choose|select|pick|prefer|go with|can do|book|works)\b"
     r"|我選|我选|可以|想要|你提|你說|你说",
     re.I,
 )
@@ -24,6 +24,9 @@ FOLLOWUP_CHOICE = re.compile(
     r"|(?:option|slot)\s*([123])\b|第\s*([一二三123])\s*(?:個|个|項|项|堂|場|场|時段|时段)",
     re.I,
 )
+CHOICE_QUESTION = re.compile(r"\b(?:explain|describe|compare|what (?:is|does)|how does)\b", re.I)
+FIRST_EMAIL = re.compile(r"\bfirst (?:email|message|reply)\b|第一封", re.I)
+LATEST_EMAIL = re.compile(r"\b(?:latest|most recent|last) (?:email|message|reply)\b|最近一封", re.I)
 FIRST_OFFER = re.compile(r"\b(?:first|initially|originally|original)\b|第一次|最初|原先", re.I)
 LATEST_OFFER = re.compile(
     r"\b(?:latest|most recent|last) (?:set|list|email|message|offer)\b|最近|最新", re.I
@@ -34,10 +37,15 @@ OPTION_SLOT = re.compile(
     re.I,
 )
 CALENDAR_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
-OPTION_MARKER = re.compile(r"(?im)^\s*(?:option\s*)?[1-9][.)\]:-]\s+|\boption\s+[1-9]\b")
+OPTION_MARKER = re.compile(r"(?i)(?<!\S)(?:option\s+)?([1-9])[.)\]:-]\s+")
 CLOCK_TIME = re.compile(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b|\b\d{1,2}\s*(?:am|pm)\b", re.I)
 ABSENCE = re.compile(
     r"\b(?:miss(?:ed|ing)?|absen(?:t|ce)|can't attend|cannot attend|won't (?:be able to )?attend)\b"
+    r"|缺席|請假|请假|不能上課|不能上课",
+    re.I,
+)
+ABSENCE_NOTICE = re.compile(
+    r"\bi\s+(?:will miss|missed|can't attend|cannot attend|won't (?:be able to )?attend)\b"
     r"|缺席|請假|请假|不能上課|不能上课",
     re.I,
 )
@@ -86,25 +94,36 @@ def _without_repeated_quotes(body: str, earlier: list[str]) -> str:
     return "\n".join(retained).strip()
 
 
-def _option_count(body: str) -> int:
-    if markers := OPTION_MARKER.findall(body):
-        return len(markers)
-    if not REQUEST_DETAIL.search(body):
-        return 0
-    return max(
-        len({value.casefold() for value in pattern.findall(body)})
-        for pattern in (OPTION_SLOT, CLOCK_TIME, CALENDAR_DATE)
+def _has_slot(text: str) -> bool:
+    return bool(
+        CALENDAR_DATE.search(text) or (OPTION_SLOT.search(text) and CLOCK_TIME.search(text))
     )
 
 
-def _excerpt(message: dict, prefix) -> str:
+def _option_count(body: str) -> int:
+    markers = list(OPTION_MARKER.finditer(body))
+    if markers:
+        for index, marker in enumerate(markers):
+            end = markers[index + 1].start() if index + 1 < len(markers) else len(body)
+            if int(marker[1]) != index + 1 or not _has_slot(body[marker.end() : end]):
+                return 0
+        return len(markers)
+    if not REQUEST_DETAIL.search(body):
+        return 0
+    options = re.split(r"\s+or\s+|或者", body, flags=re.I)
+    if len(options) > 1 and all(_has_slot(part) for part in options):
+        return len(options)
+    return int(_has_slot(body))
+
+
+def _excerpt(message: dict, prefix, limit: int) -> str:
     parts = re.split(r"\n+|(?<=[.!?。！？])\s+", message["body"])
     details = [
         part.strip()
         for part in parts
         if ABSENCE.search(part) or REQUEST_DETAIL.search(part) or OPTION_SLOT.search(part)
     ]
-    return prefix(" … ".join(details) if details else message["body"], EXCERPT_BUDGET)
+    return prefix(" … ".join(details) if details else message["body"], limit)
 
 
 def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
@@ -118,7 +137,10 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
         if count(text) <= limit:
             return text
         if tokenizer:
-            return tokenizer.prefix(text, limit)
+            try:
+                return tokenizer.prefix(text, limit)
+            except ValueError:
+                return ""  # The first character may need more tokens than the remaining budget.
         return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
     normalized, cleaned = [], []
@@ -135,21 +157,25 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
     warning = OVERSIZED_WARNING if oversized else None
     priority = []
     option_source_id = None
-    if (
-        not oversized
-        and CHOICE_REQUEST.search(source["body"])
-        and (choice := FOLLOWUP_CHOICE.search(source["body"]))
-    ):
+    if not oversized and (choice := FOLLOWUP_CHOICE.search(source["body"])):
+        shorthand = re.sub(r"[, ]+please$", "", source["body"].strip(" .!?。！？"), flags=re.I)
+        adopting_choice = FOLLOWUP_CHOICE.fullmatch(shorthand) or (
+            CHOICE_REQUEST.search(source["body"]) and not CHOICE_QUESTION.search(source["body"])
+        )
+    else:
+        adopting_choice = False
+    if adopting_choice:
         ordinal = next(value for value in choice.groups() if value).lower()
         required = {"first": 1, "1": 1, "一": 1, "third": 3, "3": 3, "三": 3}.get(ordinal, 2)
-        offers = [
-            (message, size)
-            for message in prior
-            if message["kind"] == "teacher_response" and (size := _option_count(message["body"]))
-        ]
-        # The ordinal itself does not identify the email that supplied the options.
+        replies = [(m, _option_count(m["body"])) for m in prior if m["kind"] == "teacher_response"]
+        offers = [(message, size) for message, size in replies if size]
+        # Resolve an explicit email reference before looking for options in that email.
         reference = source["body"][: choice.start()] + source["body"][choice.end() :]
-        if offers and (len(offers) == 1 or FIRST_OFFER.search(reference)):
+        if replies and FIRST_EMAIL.search(reference):
+            original, available = replies[0]
+        elif replies and LATEST_EMAIL.search(reference):
+            original, available = replies[-1]
+        elif offers and (len(offers) == 1 or FIRST_OFFER.search(reference)):
             original, available = offers[0]
         elif offers and LATEST_OFFER.search(reference):
             original, available = offers[-1]
@@ -163,12 +189,16 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
 
     if compact:
         notices = [
-            message
-            for message in prior
-            if message["kind"] == "student_email" and ABSENCE.search(message["body"])
+            (index, message)
+            for index, message in enumerate(prior)
+            if message["kind"] == "student_email" and ABSENCE_NOTICE.search(message["body"])
         ]
-        # Keep a likely absence notice available for the existing exact ID and database checks.
-        priority.extend(notices[-1:])
+        if option_source_id:
+            offer_index = next(i for i, item in enumerate(prior) if item["id"] == option_source_id)
+            preceding_notices = [message for index, message in notices if index < offer_index]
+            priority.extend(preceding_notices[-1:])
+        # Retain multiple plausible notices; the existing checks decide which is valid.
+        priority.extend(message for _, message in reversed(notices[-MAX_ABSENCE_ORIGINALS:]))
 
     visible, recovered, summary = {source_id}, [], []
     if oversized:
@@ -179,6 +209,8 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
         remaining = BODY_BUDGET - sizes[source_id]
         for message in priority:
             message_id = message["id"]
+            if message_id in visible:
+                continue
             if sizes[message_id] <= remaining:
                 visible.add(message_id)
                 recovered.append(message_id)
@@ -187,7 +219,13 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
                 warning = CONTEXT_WARNING
                 option_source_id = None
 
-        reserve = min(SUMMARY_BUDGET, remaining)
+        reserve = min(SUMMARY_BUDGET, remaining // 4)
+        newest_size = next(
+            (sizes[message["id"]] for message in reversed(prior) if message["id"] not in visible),
+            0,
+        )
+        if newest_size <= remaining:
+            reserve = min(reserve, remaining - newest_size)
         for message in reversed(prior):
             message_id = message["id"]
             if message_id not in visible and sizes[message_id] <= remaining - reserve:
@@ -199,9 +237,9 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
                 break
             if message["id"] in visible:
                 continue
-            excerpt = _excerpt(message, prefix)
+            excerpt = _excerpt(message, prefix, min(EXCERPT_BUDGET, reserve))
             size = count(excerpt)
-            if not excerpt or size > reserve:
+            if not excerpt:
                 continue
             entry = {
                 "message_id": message["id"],

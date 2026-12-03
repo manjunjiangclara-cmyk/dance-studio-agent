@@ -536,8 +536,8 @@ class WorkflowNodes:
         if warning := state["context"].get("thread_context", {}).get("warning"):
             greeting = student_greeting(state["context"].get("student", {}).get("name"))
             draft = Draft(
-                body=f"{greeting}\n\nThanks for your message. Could you confirm the original "
-                "class date and the time or option you mean?",
+                body=f"{greeting}\n\nThanks for your message. Could you confirm "
+                "which date, time or option you mean?",
                 rationale=warning,
                 questions=[],
                 review_concerns=[warning],

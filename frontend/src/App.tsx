@@ -1808,7 +1808,10 @@ function ReviewDetail({ id }: { id: string }) {
           <details className="panel response-support">
             <summary>Email context used for this draft</summary>
             {threadContext.status === "needs_confirmation" && (
-              <p>Read the original emails and confirm the request before replying.</p>
+              <p>
+                Review the original emails. If you can confirm what the student
+                meant, edit the response directly before approving it.
+              </p>
             )}
             <div className="source-links">
               {contextMessages.map((row) => (

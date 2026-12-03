@@ -96,3 +96,96 @@ def test_first_offer_missing_second_option_does_not_move_to_a_later_offer():
     ]
     context = thread_context.prepare_thread_context(messages, "source")
     assert context["thread_context"]["warning"] == thread_context.CONTEXT_WARNING
+
+
+@pytest.mark.parametrize("reply", ["Second option.", "Option 2."])
+def test_ordinal_only_followup_recovers_earlier_offer(reply):
+    messages = [
+        message("offer", "1) Thursday at 6 pm. 2) Saturday at 4 pm.", "teacher_response"),
+        message("filler", "Filler " * 6500),
+        message("source", reply),
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["thread_context"]["status"] == "summarized"
+    assert context["thread_context"]["option_source_message_id"] == "offer"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Option 1: Thursday at 6 pm. Option 1: Saturday at 4 pm.",
+        "1) Bring shoes. 2) Read the studio policy. Available Thursday at 6 pm.",
+        "You will miss Monday. Thursday at 6 pm is available.",
+    ],
+)
+def test_multiple_markers_or_days_do_not_establish_a_second_option(reply):
+    messages = [
+        message("offer", reply, "teacher_response"),
+        message("source", "Option 2."),
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["thread_context"]["warning"] == thread_context.CONTEXT_WARNING
+
+
+def test_original_notice_for_earlier_offer_survives_newer_absences():
+    messages = [
+        message("original", "I will miss my Monday class on 2026-11-23."),
+        message("offer", "1) Thursday at 6 pm. 2) Saturday at 4 pm.", "teacher_response"),
+        message("next-week", "I will miss my Monday class on 2026-11-30."),
+        message("unrelated", "I'll miss your recital; good luck! " + "Filler " * 6500),
+        message("source", "I prefer the second option from your first email."),
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["thread_context"]["recovered_message_ids"] == [
+        "offer",
+        "original",
+        "next-week",
+    ]
+
+
+def test_first_email_without_options_does_not_redirect_to_later_offer():
+    messages = [
+        message("welcome", "Thanks for getting in touch.", "teacher_response"),
+        message("offer", "1) Thursday at 6 pm. 2) Saturday at 4 pm.", "teacher_response"),
+        message("source", "Could I book the second option from your first email?"),
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["thread_context"]["warning"] == thread_context.CONTEXT_WARNING
+
+
+def test_information_request_about_an_option_does_not_pause_drafting():
+    messages = [
+        message("source", "Could you please explain the second option for tuition payments?")
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["thread_context"]["status"] == "complete"
+
+
+def test_recent_original_takes_priority_over_unused_excerpt_budget():
+    messages = [
+        message("older", "word " * 400),
+        message("recent", "word " * 700),
+        message("source", "word " * 5000),
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["thread_context"]["source_message_ids"] == ["recent", "source"]
+    assert context["thread_context"]["summary_source_message_ids"] == ["older"]
+
+
+def test_packed_bodies_fit_the_pinned_tokenizer_budget(monkeypatch):
+    tokenizer = thread_context.Tokenizer()
+    monkeypatch.setattr(thread_context, "_tokenizer", lambda *_: tokenizer)
+    messages = [
+        message("older", "學期課程和排班。" * 1500),
+        message("recent", "Thursday at 6 pm is available.", "teacher_response"),
+        message("latest", "Thanks, is that at the city studio?"),
+    ]
+    context = thread_context.prepare_thread_context(messages, "latest")
+    bodies = [
+        *(item["body"] for item in context["history"]),
+        *(item["body"] for item in context["approved_replies"]),
+        *(item["excerpt"] for item in context["thread_summary"]),
+    ]
+    assert context["thread_context"]["status"] == "summarized"
+    assert context["thread_context"]["source_message_ids"] == ["recent", "latest"]
+    assert sum(tokenizer.count(body) for body in bodies) <= thread_context.BODY_BUDGET
