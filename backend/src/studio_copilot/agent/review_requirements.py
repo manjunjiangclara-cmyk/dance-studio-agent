@@ -28,6 +28,13 @@ def review_requirements(
         )
     )
     needs_teacher_review = flow == "teacher_handoff"
+    if flow in {"absence_notice", "trial_booking"}:
+        verification = evidence_result(evidence, "verify_session_action")
+        needs_teacher_input = bool(verification.get("needs_placement"))
+        needs_student = bool(verification and not verification.get("session"))
+        needs_teacher_review = not verification or bool(
+            verification.get("issue") and not (needs_student or needs_teacher_input)
+        )
     if flow == "makeup":
         verification = evidence_result(evidence, "verify_makeup_request")
         candidates = evidence_result(evidence, "validate_makeup_candidates")
@@ -48,7 +55,9 @@ def review_requirements(
                         "full",
                         "overlapping_session",
                         "already_in_session",
+                        "original_session",
                         "requested_class_mismatch",
+                        "requested_date_mismatch",
                         "requested_time_mismatch",
                     }
                 )

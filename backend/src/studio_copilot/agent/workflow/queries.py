@@ -20,6 +20,7 @@ from studio_copilot.agent.contracts import (
 from studio_copilot.agent.enquiry import context_evidence
 from studio_copilot.agent.makeup import gather_makeup
 from studio_copilot.agent.question_resolutions import resolution_evidence, resolved_question_context
+from studio_copilot.agent.session_actions import ACTION_FLOWS, gather_action
 from studio_copilot.agent.tools import ENQUIRY_TOOLS, TOOL_TYPES, execute_tool
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,9 @@ class WorkspaceReads:
     def makeup(self, state):
         return gather_makeup(self.engine, state)
 
+    def session_action(self, state):
+        return gather_action(self.engine, state)
+
     def documents(self, state):
         from studio_copilot.documents.online import gather
 
@@ -95,6 +99,15 @@ class QueryRunner:
         self.records, self.model = records, model
 
     def gather(self, state: State) -> dict:
+        if state.get("flow") in ACTION_FLOWS:
+            try:
+                return self.records.session_action(state)
+            except SQLAlchemyError:
+                return {
+                    "evidence": [],
+                    "warnings": ["Studio records could not be verified."],
+                    "document_answers_enabled": False,
+                }
         if state.get("flow", state["context"].get("flow")) == "makeup":
             try:
                 return self.records.makeup(state)

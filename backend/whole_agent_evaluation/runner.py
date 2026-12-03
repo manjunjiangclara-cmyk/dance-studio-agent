@@ -235,7 +235,7 @@ def clear_case(engine):
         if not schema or not schema.startswith(("rag_eval_", "test_")):
             raise RuntimeError("Refusing case cleanup outside a disposable evaluation schema")
         tables = (
-            "agent_runs, messages, conversations, session_attendance, enrolments, "
+            "session_actions, agent_runs, messages, conversations, session_attendance, enrolments, "
             "class_sessions, classes, students, terms, locations"
         )
         checkpoint_tables = ("checkpoint_writes", "checkpoint_blobs", "checkpoints")

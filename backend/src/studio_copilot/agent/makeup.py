@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from studio_copilot.administration.service import conflict, require
@@ -21,6 +21,7 @@ from studio_copilot.persistence.models import (
     Conversation,
     Enrolment,
     Message,
+    SessionAction,
     SessionAttendance,
     Student,
     StudioClass,
@@ -167,6 +168,63 @@ def _notice_matches(notice, source, day, followups):
     )
 
 
+_REGISTERED_MAKEUP_REQUEST = re.compile(
+    r"\s*(?:(?:can|could|would) (?:i|you)|please)\s+"
+    r"(?:make it up|book (?:me )?(?:a |my )?makeup)\s+(?:for|on)\s+"
+    r"(?:(?P<weekday>monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s*)?"
+    r"(?P<date>\d{4}-\d{2}-\d{2})?"
+    r"(?:\s+at\s+(?P<time>(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*[ap]m))?[.!?]?\s*",
+    re.IGNORECASE,
+)
+
+
+def _registered_request(body):
+    match = _REGISTERED_MAKEUP_REQUEST.fullmatch(body)
+    return match if match and (match["date"] or match["weekday"]) else None
+
+
+def _registered_target_matches(request, source, target):
+    target_start = target.starts_at.astimezone(ZoneInfo(target.regular_class.location.timezone))
+    if (
+        request["weekday"]
+        and target_start.strftime("%A").casefold() != request["weekday"].casefold()
+    ):
+        return False
+    if request["date"]:
+        if target_start.date() != _date(request["date"]):
+            return False
+    else:
+        received = source.occurred_at.astimezone(target_start.tzinfo).date()
+        if not 0 <= (target_start.date() - received).days < 7:
+            return False
+    if request["time"]:
+        requested = re.sub(r"\s+", "", request["time"]).casefold()
+        fmt = "%I:%M%p" if ":" in requested else "%I%p"
+        try:
+            if target_start.time() != datetime.strptime(requested, fmt).time():
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def registered_notice_matches(db, notice, source, session):
+    if notice.conversation_id != source.conversation_id or not reports_absence(notice, session):
+        return False
+    if notice.id == source.id:
+        return True
+    day = session.starts_at.astimezone(ZoneInfo(session.regular_class.location.timezone)).date()
+    return all(
+        message.created_at <= source.created_at
+        and (
+            _makeup_date_change(message.body, day)
+            or reports_absence(message, session)
+            or _registered_request(message.body)
+        )
+        for message in _notice_followups(db, notice)
+    )
+
+
 def _existing_makeup(db: Session, student_id: UUID, missed_id: UUID) -> ClassSession | None:
     approved = db.scalars(
         select(AgentRun)
@@ -277,19 +335,49 @@ class WorkspaceMakeupReader:
     def notice_followups(self, notice):
         return _notice_followups(self.db, notice)
 
-    def sessions_on(self, student_id, absence_date):
+    def sessions_on(self, student_id, absence_date, *, include_released=False):
+        membership = ClassSession.students.any(student_id)
+        if include_released:
+            released = select(SessionAction.session_id).where(
+                SessionAction.student_id == student_id,
+                SessionAction.released_roster_seat.is_(True),
+            )
+            membership = or_(membership, ClassSession.id.in_(released))
         lower = datetime.combine(absence_date - timedelta(days=1), time.min, UTC)
         upper = datetime.combine(absence_date + timedelta(days=2), time.min, UTC)
         return self.db.scalars(
             select(ClassSession).where(
                 ClassSession.starts_at >= lower,
                 ClassSession.starts_at < upper,
-                ClassSession.students.any(student_id),
+                membership,
             )
         )
 
     def session(self, session_id):
         return require(self.db, ClassSession, session_id)
+
+    def registered_notice(self, session, source):
+        if session is None:
+            return None
+        record = approved_absence(self.db, self.student_id, session.id)
+        notice = self.notice(record.source_message_id) if record else None
+        if (
+            notice is None
+            or notice.occurred_at != record.received_at
+            or _notice_digest(notice) != record.source_digest
+            or not registered_notice_matches(self.db, notice, source, session)
+        ):
+            return None
+        if self.student_id in session.students:
+            return notice, False
+        if record.released_roster_seat:
+            run = require(self.db, AgentRun, record.approved_run_id)
+            original = evidence_result(run.evidence, "verify_session_action").get("session") or {}
+            if run.approved_response_id and all(
+                original.get(field) == value for field, value in _snapshot(session).items()
+            ):
+                return notice, True
+        return None
 
     def existing_makeup(self, student_id, missed_id):
         return _existing_makeup(self.db, student_id, missed_id)
@@ -321,6 +409,90 @@ class WorkspaceMakeupReader:
 
     def overlaps(self, student_id, session):
         return overlapping_session(self.db, student_id, session)
+
+
+def original_sessions(reader, student_id, day, enrolments, *, include_released=False):
+    if day is None:
+        return []
+    active_classes = {item["class_id"] for item in enrolments}
+    sessions = (
+        reader.sessions_on(student_id, day, include_released=True)
+        if include_released
+        else reader.sessions_on(student_id, day)
+    )
+    return [
+        session
+        for session in sessions
+        if str(session.class_id) in active_classes
+        and session.starts_at.astimezone(ZoneInfo(session.regular_class.location.timezone)).date()
+        == day
+    ]
+
+
+def match_original_session(reader, student_id, day, enrolments, parsed, notice=None):
+    if day is None:
+        return None, "Confirm the missed class and its date."
+    matches = original_sessions(reader, student_id, day, enrolments)
+    if notice is not None:
+        matches = [session for session in matches if reports_absence(notice, session)]
+    if len(matches) != 1:
+        return None, "The missed class/date must match one enrolled session in your student list."
+    if parsed.get("absence_class_id") and str(matches[0].class_id) != str(
+        parsed["absence_class_id"]
+    ):
+        return None, "The selected class does not match the missed session."
+    return matches[0], None
+
+
+def approved_absence(db, student_id, session_id):
+    return db.scalar(
+        select(SessionAction).where(
+            SessionAction.student_id == student_id,
+            SessionAction.session_id == session_id,
+            SessionAction.kind == "absence_notice",
+        )
+    )
+
+
+def reports_absence(notice, session):
+    zone = ZoneInfo(session.regular_class.location.timezone)
+    day = session.starts_at.astimezone(zone).date()
+    if _explicit_absence_notice(notice, day):
+        return True
+    received = notice.occurred_at.astimezone(zone).date()
+    weekday = day.strftime("%A")
+    cancel_booking = r"please cancel my (?:booking|place) (?:for|on)"
+    if re.fullmatch(
+        rf"{cancel_booking}\s+(?:{weekday}\s+)?{day.isoformat()}[.!]?",
+        notice.body.strip(),
+        re.IGNORECASE,
+    ):
+        return True
+    class_name = re.escape(session.regular_class.name)
+    clock = session.starts_at.astimezone(zone).strftime("%I:%M").lstrip("0")
+    clocks = (clock, clock.split(":")[0]) if clock.endswith(":00") else (clock,)
+    clock_pattern = "|".join(map(re.escape, clocks))
+    period = session.starts_at.astimezone(zone).strftime("%p")
+    level = re.escape(session.regular_class.level)
+    named_statement = (
+        r"\s*(?:(?:sorry,?\s+)?i\s+(?:will miss|missed|cannot attend|can't attend|"
+        rf"can't come to|won't be able to attend)\s+(?:my |the )?{class_name}"
+        rf"|{cancel_booking}\s+(?:the )?{class_name}"
+        rf"|please cancel my\s+(?:{class_name}|{level})\s+(?:booking|place))"
+        rf"(?:\s+at\s+(?:{clock_pattern})\s*{period})?"
+        rf"\s+on\s+(?:{weekday}\s+)?{day.isoformat()}[.!]?\s*"
+    )
+    if re.fullmatch(named_statement, notice.body, re.IGNORECASE):
+        return True
+    statement = (
+        r"(?:sorry[,]?\s+)?(?:i\s+(?:will miss|cannot attend|can't attend|can't come|"
+        rf"won't be able to attend|won't be able to make)|{cancel_booking})"
+        rf"\s+(?:(?:my |the )?class (?:this |on )?|this )?{weekday}[.!]?"
+    )
+    return (
+        0 <= (day - received).days < 7
+        and re.fullmatch(statement, notice.body.strip(), re.IGNORECASE) is not None
+    )
 
 
 def gather_makeup(engine, state: dict) -> dict:
@@ -358,36 +530,40 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
         "references": [],
     }
     issues = verification["issues"]
-    enrolments = []
-    if absence_date is None:
-        issues.append("Confirm the missed class and its date.")
-    else:
-        enrolments = tool("get_enrolments", {"on_date": absence_date.isoformat()})["items"]
-    active_classes = {e["class_id"] for e in enrolments}
-    matches = []
-    if absence_date is not None:
-        sessions = reader.sessions_on(student_id, absence_date)
-        for session in sessions:
-            zone = ZoneInfo(session.regular_class.location.timezone)
+    enrolments = (
+        tool("get_enrolments", {"on_date": absence_date.isoformat()})["items"]
+        if absence_date is not None
+        else []
+    )
+    missed, issue = match_original_session(reader, student_id, absence_date, enrolments, parsed)
+    registered = None
+    released_seat = False
+    if hasattr(reader, "registered_notice"):
+        # Also consider original seats released by an approved notice in this thread.
+        originals = original_sessions(
+            reader, student_id, absence_date, enrolments, include_released=True
+        )
+        pairs = [
+            (session, registration)
+            for session in originals
             if (
-                session.starts_at.astimezone(zone).date() == absence_date
-                and str(session.class_id) in active_classes
-            ):
-                matches.append(session)
-        if len(matches) != 1:
-            issues.append(
-                "The missed class/date must match one enrolled session in your student list."
+                not parsed.get("absence_class_id")
+                or str(session.class_id) == str(parsed["absence_class_id"])
             )
-        elif parsed.get("absence_class_id") and str(matches[0].class_id) != str(
-            parsed["absence_class_id"]
-        ):
-            issues.append("The selected class does not match the missed session.")
-    missed = matches[0] if len(matches) == 1 else None
+            and (registration := reader.registered_notice(session, source)) is not None
+        ]
+        if len(pairs) == 1:
+            missed, (registered, released_seat) = pairs[0]
+            issue = None
+        elif len(pairs) > 1:
+            issue = "More than one approved absence matches the missed date."
+    if issue:
+        issues.append(issue)
     try:
         notice_id = UUID(str(parsed.get("absence_message_id")))
     except (TypeError, ValueError):
         notice_id = None
-    notice = reader.notice(notice_id) if notice_id else None
+    notice = registered or (reader.notice(notice_id) if notice_id else None)
     visible_ids = {
         m["id"] for m in context.get("history", []) if m.get("kind") == "student_email"
     } | {str(source_id)}
@@ -401,8 +577,10 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
         or notice.created_at > source.created_at
     ):
         issues.append("Confirm the student email that reported this absence.")
-    elif missed is not None and not _notice_matches(
-        notice, source, absence_date, reader.notice_followups(notice)
+    elif (
+        missed is not None
+        and registered is None
+        and not _notice_matches(notice, source, absence_date, reader.notice_followups(notice))
     ):
         issues.append("Staff must confirm that the selected email reports this absence.")
     elif missed is not None:
@@ -433,7 +611,7 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
                 "The attendance record says the student attended this session; "
                 "staff review is needed."
             )
-        elif status == "unknown" and missed.ends_at <= now:
+        elif status == "unknown" and missed.ends_at <= now and not released_seat:
             issues.append(
                 "Attendance for the missed session is not recorded; staff review is needed."
             )
@@ -448,6 +626,8 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
             absence_date=absence_date.isoformat(),
             missed_session=_snapshot(missed),
             notice_digest=_notice_digest(notice),
+            registered_notice=registered is not None,
+            released_roster_seat=released_seat,
             references=[
                 "session:" + str(missed.id),
                 "enrolment:" + enrolment["id"],
@@ -464,6 +644,7 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
     date_conflict = change is not None and not _matches_date_change(change, preferred, weekday)
     if date_conflict:
         warnings.append("The interpreted makeup date differs from the latest email.")
+    registered_request = (_registered_request(source.body) or change) if registered else None
     requested_class = parsed.get("preferred_class_name")
     requested_time_text = parsed.get("preferred_time")
     requested_time = _local_time(requested_time_text)
@@ -562,7 +743,11 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
                     if item["id"] in pending:
                         item["makeup_status"] = "awaiting_review"
                     reason = None
-                    if requested_class and (
+                    if registered_request and not _registered_target_matches(
+                        registered_request, source, session
+                    ):
+                        reason = "requested_date_mismatch"
+                    elif requested_class and (
                         " ".join(requested_class.casefold().split())
                         != " ".join(session.regular_class.name.casefold().split())
                     ):
@@ -578,6 +763,8 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
                         reason = "past"
                     elif item["student_already_in_session"]:
                         reason = "already_in_session"
+                    elif session.id == missed.id:
+                        reason = "original_session"
                     elif len(session.students) >= session.capacity:
                         reason = "full"
                     elif reader.overlaps(student_id, session):
@@ -744,6 +931,8 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
         notice_id = UUID(verified["absence_message_id"])
     except (KeyError, TypeError, ValueError):
         conflict("Regenerate the draft: its absence verification is incomplete.")
+    if target_id == missed_id:
+        conflict("A makeup must be a different session from the original class.")
     # Match enrolment edit lock order; then acquire all class locks in stable UUID order.
     conversation = require(db, Conversation, run.conversation_id)
     require(db, Student, conversation.student_id, lock=True)
@@ -760,12 +949,21 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
     source = require(db, Message, run.source_message_id)
     conversation = require(db, Conversation, run.conversation_id)
     day = _date(verified.get("absence_date"))
+    reader = WorkspaceMakeupReader(db, conversation.student_id, source.id, run.policy_snapshot)
+    released_seat = False
+    if verified.get("registered_notice"):
+        registration = reader.registered_notice(missed, source)
+        provenance_valid = bool(registration and registration[0].id == notice.id)
+        released_seat = bool(provenance_valid and registration[1])
+    else:
+        provenance_valid = _notice_context_unambiguous(db, notice, source, day) if day else False
     if (
         day is None
         or enrolment.student_id != conversation.student_id
         or enrolment.class_id != missed.class_id
         or not enrolment.is_active_on(day)
-        or conversation.student_id not in missed.students
+        or (conversation.student_id not in missed.students and not released_seat)
+        or (verified.get("released_roster_seat") and not released_seat)
         or missed.starts_at.astimezone(ZoneInfo(missed.regular_class.location.timezone)).date()
         != day
         or _snapshot(missed) != verified.get("missed_session")
@@ -775,7 +973,7 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
         or notice.occurred_at > source.occurred_at
         or notice.created_at > source.created_at
         or _notice_digest(notice) != verified.get("notice_digest")
-        or not _notice_context_unambiguous(db, notice, source, day)
+        or not provenance_valid
     ):
         conflict(
             "The missed-session or absence records changed. Request a new draft before booking."
@@ -787,36 +985,49 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
     ):
         conflict("The proposed date differs from the latest student email.")
 
+    request = (
+        (_registered_request(source.body) or change) if verified.get("registered_notice") else None
+    )
+    if request and not _registered_target_matches(request, source, target):
+        conflict("The proposed date or time differs from the latest student email.")
+
     if (
         run.policy_snapshot.get("absence_notice_before_start")
         and notice.occurred_at >= missed.starts_at
     ):
         conflict("The absence notice was late. Review the request before arranging a makeup.")
-    active_classes = {
-        row.class_id
+    enrolments = [
+        {"class_id": str(row.class_id)}
         for row in db.scalars(
             select(Enrolment).where(Enrolment.student_id == conversation.student_id)
         )
         if row.is_active_on(day)
-    }
-    nearby_sessions = db.scalars(
-        select(ClassSession).where(
-            ClassSession.starts_at >= datetime.combine(day - timedelta(days=1), time.min, UTC),
-            ClassSession.starts_at < datetime.combine(day + timedelta(days=2), time.min, UTC),
-            ClassSession.students.any(conversation.student_id),
-        )
+    ]
+    nearby_sessions = original_sessions(
+        reader,
+        conversation.student_id,
+        day,
+        enrolments,
+        include_released=bool(verified.get("registered_notice")),
     )
     matches = [
         session.id
         for session in nearby_sessions
-        if session.class_id in active_classes
-        and session.starts_at.astimezone(ZoneInfo(session.regular_class.location.timezone)).date()
-        == day
+        if not verified.get("registered_notice")
+        or (
+            reports_absence(notice, session)
+            and (
+                conversation.student_id in session.students
+                or reader.registered_notice(session, source) is not None
+            )
+        )
     ]
     if matches != [missed.id]:
         conflict("The absence notice no longer identifies one session. Request a new draft.")
     status = attendance_status(db, conversation.student_id, missed.id)
-    if status == "attended" or (status == "unknown" and missed.ends_at <= datetime.now(UTC)):
+    if status == "attended" or (
+        status == "unknown" and missed.ends_at <= datetime.now(UTC) and not released_seat
+    ):
         conflict("Attendance no longer supports this makeup. Request a new draft before booking.")
     rank = attended_level(db, conversation.student_id, run.policy_snapshot, datetime.now(UTC))
     order = [level.casefold() for level in run.policy_snapshot.get("level_order", [])]

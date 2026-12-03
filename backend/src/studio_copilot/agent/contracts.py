@@ -50,7 +50,14 @@ class Routing(StrictModel):
     request_summary: str = Field(min_length=1, max_length=2000)
     needs_clarification: bool
     reason: str = Field(min_length=1, max_length=1000)
-    action: Literal["information_only", "makeup_booking", "other_action", "unclear"] = "unclear"
+    action: Literal[
+        "information_only",
+        "makeup_booking",
+        "absence_notice",
+        "trial_booking",
+        "other_action",
+        "unclear",
+    ] = "unclear"
 
 
 class DemoEvidenceRoute(StrictModel):
@@ -74,6 +81,15 @@ class MakeupInterpretation(RequestInterpretation):
     location_preference: str | None
     absence_message_id: UUID | None = None
     absence_class_id: UUID | None = None
+
+
+class TrialInterpretation(RequestInterpretation):
+    class_name: str | None
+    local_date: str | None
+    local_time: str | None
+    location_name: str | None
+    request_quote: str | None
+    accepts_offer: bool
 
 
 EnquiryText = Annotated[str, Field(min_length=1, max_length=2000)]
@@ -189,6 +205,7 @@ class ModelContextLimitError(ModelError):
 class Model(Protocol):
     def route(self, context: dict) -> Routing: ...
     def interpret_makeup(self, context: dict) -> MakeupInterpretation: ...
+    def interpret_trial(self, context: dict) -> TrialInterpretation: ...
     def interpret_enquiry(self, context: dict) -> EnquiryInterpretation: ...
     def choose_tools(self, context: dict, transcript: list[dict]) -> ToolTurn: ...
     def draft(self, context: dict) -> Draft: ...

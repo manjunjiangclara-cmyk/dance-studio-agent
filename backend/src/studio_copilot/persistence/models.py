@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -413,6 +414,41 @@ class Message(Record, Base):
     )
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
+
+
+class SessionAction(Record, Base):
+    """Teacher-approved notice or one-off trial linked to its source message."""
+
+    __tablename__ = "session_actions"
+    __table_args__ = (
+        CheckConstraint("kind IN ('absence_notice', 'trial_booking')", name="valid_kind"),
+        CheckConstraint(
+            "NOT released_roster_seat OR kind = 'absence_notice'", name="absence_releases_seat"
+        ),
+        UniqueConstraint("student_id", "session_id", "kind"),
+        Index(
+            "uq_session_actions_trial_student",
+            "student_id",
+            unique=True,
+            postgresql_where=text("kind = 'trial_booking'"),
+        ),
+        {"info": {"database_browser": False}},
+    )
+
+    kind: Mapped[str] = mapped_column(String(20))
+    student_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("students.id", ondelete="RESTRICT"))
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("class_sessions.id", ondelete="RESTRICT")
+    )
+    source_message_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("messages.id", ondelete="RESTRICT")
+    )
+    approved_run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="RESTRICT"), unique=True
+    )
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    source_digest: Mapped[str] = mapped_column(String(64))
+    released_roster_seat: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
 
 
 class AgentRun(Record, Base):

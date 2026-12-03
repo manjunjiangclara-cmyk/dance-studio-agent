@@ -18,6 +18,7 @@ from studio_copilot.agent.proposals import (
     legacy_confirmation_body,
 )
 from studio_copilot.agent.question_resolutions import require_resolved_questions
+from studio_copilot.agent.session_actions import commit_action
 from studio_copilot.agent.tools import enrolments
 from studio_copilot.bookings.service import create_booking
 from studio_copilot.persistence.models import (
@@ -341,6 +342,9 @@ class WorkflowStore:
                         if current != snapshot:
                             conflict("The confirmed makeup changed. Regenerate the schedule reply.")
                 require_resolved_questions(run)
+                if action := run.draft_details.get("action_proposal"):
+                    draft = require(db, Message, run.draft_message_id)
+                    commit_action(db, run, action, draft.body if body is None else body)
                 proposal = run.draft_details.get("booking_session_id")
                 if proposal:
                     draft = require(db, Message, run.draft_message_id)
@@ -425,7 +429,15 @@ class WorkflowStore:
                 return None
             conversation = require(db, Conversation, run.conversation_id)
             return _confirmed_booking(
-                db, conversation.student_id, run.draft_details.get("booking_session_id")
+                db,
+                conversation.student_id,
+                run.draft_details.get("booking_session_id")
+                or (
+                    run.draft_details["action_proposal"]["session"]["id"]
+                    if (run.draft_details.get("action_proposal") or {}).get("kind")
+                    == "trial_booking"
+                    else None
+                ),
             )
 
     def approved_response(self, run_id: str) -> str:

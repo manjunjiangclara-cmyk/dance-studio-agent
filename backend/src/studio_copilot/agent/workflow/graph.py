@@ -64,6 +64,7 @@ class Workflow:
             "load": nodes.load,
             "route": nodes.route,
             "interpret": nodes.interpret,
+            "interpret_trial": nodes.interpret_trial,
             "interpret_general": nodes.interpret_general,
             "remember_student": nodes.remember_student,
             "gather": nodes.gather,
@@ -85,11 +86,14 @@ class Workflow:
             lambda state: state["flow"],
             {
                 "makeup": "interpret",
+                "absence_notice": "interpret",
+                "trial_booking": "interpret_trial",
                 "enquiry": "interpret_general",
                 "teacher_handoff": "interpret_general",
             },
         )
         builder.add_edge("interpret", "remember_student")
+        builder.add_edge("interpret_trial", "remember_student")
         builder.add_edge("interpret_general", "remember_student")
         builder.add_edge("remember_student", "gather")
         builder.add_edge("gather", "draft")

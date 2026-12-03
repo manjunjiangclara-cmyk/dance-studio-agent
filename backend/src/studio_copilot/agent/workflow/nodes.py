@@ -20,6 +20,7 @@ from studio_copilot.agent.contracts import (
     Review,
     Routing,
     State,
+    TrialInterpretation,
 )
 from studio_copilot.agent.document_answers import (
     EVIDENCE_MARKER,
@@ -40,6 +41,7 @@ from studio_copilot.agent.question_resolutions import (
     resolved_question_context,
     validate_resolution_update,
 )
+from studio_copilot.agent.session_actions import ACTION_FLOWS, action_draft, trial_offer
 from studio_copilot.agent.workflow.queries import QueryRunner, WorkspaceReads
 
 logger = logging.getLogger(__name__)
@@ -260,6 +262,11 @@ def select_flow(routing: Routing) -> str:
     intents = set(routing.intents)
     if routing.action == "information_only":
         return "enquiry"
+    if not routing.needs_clarification:
+        if routing.action == "absence_notice" and intents == {"absence"}:
+            return "absence_notice"
+        if routing.action == "trial_booking" and intents == {"new_student_enquiry"}:
+            return "trial_booking"
     if (
         routing.action == "makeup_booking"
         and "makeup" in intents
@@ -402,6 +409,7 @@ class WorkflowNodes:
         self, store, model: Model, *, records=None, evidence_review=None, draft_override=None
     ):
         self.store, self.model = store, model
+        self.workspace = records is None
         self.queries = QueryRunner(
             records if records is not None else WorkspaceReads(store.engine), model
         )
@@ -422,6 +430,10 @@ class WorkflowNodes:
                 request_summary="Student enquiry needs teacher assessment.",
                 needs_clarification=True,
                 reason="The routing model was unavailable.",
+            )
+        if not self.workspace and routing.action in ACTION_FLOWS:
+            routing.action = (
+                "information_only" if routing.action == "absence_notice" else "other_action"
             )
         flow, result = select_flow(routing), routing.model_dump()
         self.store.save_routing(state["run_id"], result, flow)
@@ -445,6 +457,11 @@ class WorkflowNodes:
         """Makeup-specific extraction, reached only after routing."""
         return {
             "interpretation": self.model.interpret_makeup(state["context"]).model_dump(mode="json")
+        }
+
+    def interpret_trial(self, state: State) -> dict:
+        return {
+            "interpretation": self.model.interpret_trial(state["context"]).model_dump(mode="json")
         }
 
     def _enquiry_interpretation(self, state: State, feedback: str = "") -> EnquiryInterpretation:
@@ -500,7 +517,11 @@ class WorkflowNodes:
 
     def remember_student(self, state: State) -> dict:
         flow = state.get("flow", "makeup")
-        schema = MakeupInterpretation if flow == "makeup" else EnquiryInterpretation
+        schema = {
+            "makeup": MakeupInterpretation,
+            "absence_notice": MakeupInterpretation,
+            "trial_booking": TrialInterpretation,
+        }.get(flow, EnquiryInterpretation)
         interpretation = schema.model_validate(state["interpretation"])
         self.store.remember_student(state["run_id"], interpretation, state.get("routing", {}), flow)
         logger.info("student_memory_updated", extra={"run_id": state["run_id"]})
@@ -510,6 +531,8 @@ class WorkflowNodes:
         return self.queries.gather(state)
 
     def draft(self, state: State) -> dict:
+        if state.get("flow") in ACTION_FLOWS:
+            return {"draft": action_draft(state)}
         review_updates = {}
         if self.evidence_review is not None and not state.get("question_resolutions"):
             questions = self.evidence_review(state)
@@ -784,7 +807,14 @@ class WorkflowNodes:
                 draft.review_concerns.append(
                     "An unapproved follow-up promise was removed from the draft."
                 )
-        return {"draft": draft.model_dump(mode="json"), **review_updates}
+        result = draft.model_dump(mode="json")
+        if (
+            self.workspace
+            and not document_mode
+            and (offer := trial_offer(self.store.engine, state, draft))
+        ):
+            result.update(body=draft.body, trial_offer=offer)
+        return {"draft": result, **review_updates}
 
     def persist_draft(self, state: State) -> dict:
         self.store.save_draft(
@@ -822,10 +852,13 @@ class WorkflowNodes:
         }
         state = {**state, "context": context}
         update = {"attempt": state["attempt"] + 1, "feedback": feedback, "context": context}
-        if state.get("flow") == "makeup":
-            # Refresh extracted preferences/provenance before the fixed checks. This also
-            # lets a legacy checkpoint acquire the newly required absence references.
-            interpretation = self.model.interpret_makeup(
+        if state.get("flow") in ACTION_FLOWS | {"makeup"}:
+            interpret = (
+                self.model.interpret_trial
+                if state["flow"] == "trial_booking"
+                else self.model.interpret_makeup
+            )
+            interpretation = interpret(
                 {
                     **state["context"],
                     "previous_interpretation": state["interpretation"],

@@ -14,7 +14,9 @@ DATASET = Path(__file__).with_name("scenarios.json")
 class Expectation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    flow: Literal["makeup", "enquiry", "teacher_handoff"] | None = None
+    flow: (
+        Literal["makeup", "enquiry", "teacher_handoff", "absence_notice", "trial_booking"] | None
+    ) = None
     intents: list[Intent] = Field(default_factory=list)
     fields: dict[
         Literal["absence_date", "preferred_date", "preferred_weekday", "preferred_class_name"],
@@ -22,6 +24,8 @@ class Expectation(BaseModel):
     ] = {}
     missing_details: bool | None = None
     proposal: Literal["thursday", "saturday", "none"] = "none"
+    action_proposal: Literal["absence_notice", "trial_booking"] | None = None
+    releases_seat: bool | None = None
     required_tools: list[
         Literal[
             "get_timetable",
@@ -47,6 +51,7 @@ class Expectation(BaseModel):
         Literal[
             "full",
             "already_in_session",
+            "original_session",
             "past",
             "above_attended_level",
             "unknown_level",
