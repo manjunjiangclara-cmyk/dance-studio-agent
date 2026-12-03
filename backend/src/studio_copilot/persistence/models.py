@@ -422,6 +422,12 @@ class SessionAction(Record, Base):
     __table_args__ = (
         CheckConstraint("kind IN ('absence_notice', 'trial_booking')", name="valid_kind"),
         UniqueConstraint("student_id", "session_id", "kind"),
+        Index(
+            "uq_session_actions_trial_student",
+            "student_id",
+            unique=True,
+            postgresql_where=text("kind = 'trial_booking'"),
+        ),
         {"info": {"database_browser": False}},
     )
 

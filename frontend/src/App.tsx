@@ -1724,14 +1724,20 @@ function ReviewDetail({ id }: { id: string }) {
                 <Check size={17} />
                 {busy
                   ? "Processing…"
-                  : proposal
-                    ? "Approve and book class"
-                    : "Approve and save response"}
+                  : classAction?.kind === "absence_notice"
+                    ? "Approve and record absence"
+                    : classAction?.kind === "trial_booking"
+                      ? "Approve and book trial"
+                      : proposal
+                        ? "Approve and book class"
+                        : "Approve and save response"}
               </button>
               <p className="muted footnote">
-                {proposal
-                  ? "Books the proposed session and saves your response together. No email is sent."
-                  : "Saves your response. No booking is proposed and no email is sent."}
+                {classAction?.kind === "absence_notice"
+                  ? "Records the absence notice and saves your response together."
+                  : classAction?.kind === "trial_booking" || proposal
+                    ? "Books the proposed session and saves your response together. No email is sent."
+                    : "Saves your response. No booking is proposed and no email is sent."}
               </p>
               {approvalBlockedReason && (
                 <p className="approval-guidance" role="status">

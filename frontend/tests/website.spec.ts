@@ -1,6 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import examples from "../src/data/examples.v1.json" with { type: "json" };
 import schema from "../src/data/schema.v1.json" with { type: "json" };
+import type { Run } from "../src/types";
 
 const alex = examples.students.find(
   (student) => student.display_name === "Alex Morgan",
@@ -484,9 +485,14 @@ async function mockWorkspace(
     conflict?: boolean;
     approval?: boolean;
     failIntake?: boolean;
+    classAction?: NonNullable<Run["draft_details"]["action_proposal"]>;
   } = {},
 ) {
-  let current = structuredClone(run);
+  let current: Run = structuredClone(run);
+  if (options.classAction) {
+    current.draft_details.booking_session_id = null;
+    current.draft_details.action_proposal = options.classAction;
+  }
   let responseBody: unknown;
   let intakeCount = 0;
   const messages = examples.messages.filter(
@@ -582,6 +588,52 @@ async function mockWorkspace(
     });
   });
   return { getBody: () => responseBody, getIntakeCount: () => intakeCount };
+}
+
+for (const action of [
+  {
+    kind: "absence_notice",
+    proposal: "Proposed absence notice",
+    approve: "Approve and record absence",
+    confirmed: "Absence notice recorded",
+  },
+  {
+    kind: "trial_booking",
+    proposal: "Proposed trial booking",
+    approve: "Approve and book trial",
+    confirmed: "Trial booking confirmed",
+  },
+] as const) {
+  test(`owner can review and approve ${action.kind}`, async ({ page }) => {
+    const mock = await mockWorkspace(page, {
+      approval: true,
+      classAction: {
+        kind: action.kind,
+        session: {
+          id: session.id,
+          class_name: "Saturday Level 2",
+          starts_at: session.starts_at,
+          timezone: "Australia/Melbourne",
+          location_name: "Studio A",
+        },
+      },
+    });
+    await page.goto(`/workspace/reviews/${run.id}`);
+    const proposal = page.getByRole("region", { name: action.proposal });
+    await expect(proposal).toContainText("13 February 2027");
+    await expect(proposal).toContainText("Studio A");
+    await expect(
+      page.getByLabel("Final response", { exact: true }),
+    ).toBeDisabled();
+    await page.getByRole("button", { name: action.approve }).click();
+    await expect(
+      page.getByRole("region", { name: action.confirmed }),
+    ).toBeVisible();
+    expect(mock.getBody()).toMatchObject({
+      action: "approve",
+      expected_revision: run.revision,
+    });
+  });
 }
 
 test("owner overview retains studio metrics", async ({ page }) => {

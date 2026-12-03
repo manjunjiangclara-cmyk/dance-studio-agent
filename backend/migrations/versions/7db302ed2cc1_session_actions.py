@@ -51,6 +51,14 @@ def upgrade():
         sa.UniqueConstraint("student_id", "session_id", "kind"),
     )
 
+    op.create_index(
+        "uq_session_actions_trial_student",
+        "session_actions",
+        ["student_id"],
+        unique=True,
+        postgresql_where=sa.text("kind = 'trial_booking'"),
+    )
+
 
 def downgrade():
     op.drop_table("session_actions")

@@ -176,6 +176,9 @@ def test_trial_approval_adds_only_one_dated_membership(rig, trial_request, db_en
         "Please book my Level 2 trial on 2027-02-11 at 6 pm if it's free.",
         "Please book my Level 2 trial on 2027-02-11 at 6 pm or 7 pm.",
         "Please book my first trial.\n\n> Level 2 on 2027-02-11 at 6 pm.",
+        "Please book my Level 1 trial on 2027-02-11 at 6 pm. Is Level 2 available?",
+        "Please book my Level 2 trial on 2027-02-11 at 6 pm at Northcote.",
+        "Please book my Level 2 trial on 11 February 2028 at 6 pm.",
     ],
 )
 def test_trial_without_single_explicit_consent_has_no_proposal(rig, trial_request, db_engine, body):
@@ -303,3 +306,98 @@ def test_short_acceptance_reuses_the_last_verified_trial_offer(rig, trial_reques
     assert run["draft_details"]["action_proposal"]["session"]["id"] == str(trial_request["session"])
     result = review(rig[0], run, "approve")
     assert result.status_code == 200, result.text
+
+
+def test_prior_trial_remains_recorded_after_roster_removal(rig, trial_request, db_engine):
+    configure_trial(rig[1])
+    first = start(rig, trial_request)
+    assert review(rig[0], first, "approve").status_code == 200
+    with Session(db_engine) as db, db.begin():
+        source = db.get(Message, trial_request["source"])
+        db.get(ClassSession, trial_request["session"]).students = []
+        repeated = Message(
+            conversation_id=source.conversation_id,
+            kind="student_email",
+            body=source.body,
+            occurred_at=source.occurred_at + timedelta(hours=1),
+        )
+        db.add(repeated)
+        db.flush()
+        request = {**trial_request, "source": repeated.id}
+    current = start(rig, request)
+    assert not current["draft_details"].get("action_proposal")
+    assert "already recorded" in current["draft_details"]["rationale"]
+
+
+def test_named_absence_can_resolve_two_classes_on_the_same_day(rig, scenario, db_engine):
+    rig[1].routing = route("absence_notice", "absence")
+    with Session(db_engine) as db, db.begin():
+        original = db.get(ClassSession, scenario["session"])
+        new_class = StudioClass(
+            name="Evening Tap",
+            level="Level 2",
+            term_id=original.regular_class.term_id,
+            location_id=original.regular_class.location_id,
+        )
+        db.add(
+            Enrolment(
+                student_id=scenario["student"],
+                regular_class=new_class,
+                starts_on=original.regular_class.term.starts_on,
+            )
+        )
+        db.add(
+            ClassSession(
+                regular_class=new_class,
+                starts_at=original.starts_at + timedelta(hours=2),
+                ends_at=original.ends_at + timedelta(hours=2),
+                capacity=12,
+                students=[scenario["student"]],
+            )
+        )
+        db.get(
+            Message, scenario["source"]
+        ).body = "I can't attend Monday Level 2 at 6 pm on 2027-02-08."
+    run = start(rig, scenario)
+    assert run["draft_details"]["action_proposal"]["session"]["id"] == str(scenario["session"])
+    result = review(rig[0], run, "approve")
+    assert result.status_code == 200, result.text
+
+
+def test_registered_notice_cannot_book_the_wrong_requested_time(
+    rig, scenario, trial_request, db_engine
+):
+    model = rig[1]
+    model.routing = route("absence_notice", "absence")
+    with Session(db_engine) as db, db.begin():
+        db.get(Message, scenario["source"]).body = "I can't come this Monday."
+    notice = start(rig, scenario)
+    assert review(rig[0], notice, "approve").status_code == 200
+    with Session(db_engine) as db, db.begin():
+        original = db.get(Message, scenario["source"])
+        followup = Message(
+            conversation_id=original.conversation_id,
+            kind="student_email",
+            body="Could I make it up on Thursday at 7 pm?",
+            occurred_at=original.occurred_at + timedelta(hours=2),
+        )
+        db.add(followup)
+        db.flush()
+        request = {**scenario, "source": followup.id}
+    model.routing = None
+    model.draft = lambda context: Draft(
+        body="Thursday selected.",
+        rationale="Scripted booking.",
+        questions=[],
+        references=["session:" + str(trial_request["session"])],
+        booking_session_id=trial_request["session"],
+    )
+    run = start(rig, request)
+    assert run["draft_details"]["booking_session_id"] is None
+    validated = next(
+        item["result"] for item in run["evidence"] if item["tool"] == "validate_makeup_candidates"
+    )
+    assert {
+        "session_id": str(trial_request["session"]),
+        "reason": "requested_date_mismatch",
+    } in validated["excluded"]

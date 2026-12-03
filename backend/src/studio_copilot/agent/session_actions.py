@@ -1,6 +1,7 @@
 """Read and validate teacher-reviewable absence notices and one-off trials."""
 
 import re
+from calendar import month_name
 from datetime import UTC, date, datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -20,7 +21,6 @@ from studio_copilot.agent.makeup import (
     approved_absence,
     evidence_result,
     match_original_session,
-    reports_absence,
 )
 from studio_copilot.agent.proposals import confirmation_body, session_description
 from studio_copilot.agent.tools import enrolments
@@ -44,6 +44,8 @@ from studio_copilot.persistence.models import (
 )
 
 ACTION_FLOWS = {"absence_notice", "trial_booking"}
+MONTHS = "|".join(month_name[1:])
+POLITE_LINE = re.compile(r"(?:hi|hello|thanks|thank you)[ ,.!]*", re.IGNORECASE)
 
 
 def _details(session):
@@ -66,11 +68,11 @@ def _labels(session):
 def _absence(reader, source, parsed):
     day = _date(parsed.get("absence_date"))
     items = reader.tool("get_enrolments", {"on_date": day.isoformat()})["items"] if day else []
-    session, issue = match_original_session(reader, reader.student_id, day, items, parsed)
+    session, issue = match_original_session(
+        reader, reader.student_id, day, items, parsed, notice=source
+    )
     if issue:
         return None, issue
-    if not reports_absence(source, session):
-        return None, "Confirm which class the student is notifying us they will miss."
     return session, None
 
 
@@ -100,17 +102,32 @@ def _named_in_request(session, text, reference_at):
     local_reference = reference_at.astimezone(start.tzinfo).date()
     days_ahead = (start.date() - local_reference).days
     explicit_dates = set(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", text))
+    written_dates = re.findall(
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + MONTHS + r")(?:\s+(\d{4}))?\b",
+        text,
+        re.IGNORECASE,
+    )
+    if any(
+        int(day) != start.day
+        or month.casefold() != start.strftime("%B").casefold()
+        or (year and int(year) != start.year)
+        for day, month, year in written_dates
+    ):
+        return False
+    if not (explicit_dates or written_dates) and re.search(r"\bnext\s+", text, re.I):
+        return False
     if explicit_dates and explicit_dates != {start.date().isoformat()}:
         return False
     dated = (
         bool(explicit_dates)
-        or re.search(rf"\b{start.day}\s+{start:%B}\b", text, re.I)
+        or bool(written_dates)
         or (days_ahead == 0 and re.search(r"\btoday\b", text, re.I))
         or (days_ahead == 1 and re.search(r"\btomorrow\b", text, re.I))
         or (0 <= days_ahead < 7 and re.search(rf"\b{start:%A}\b", text, re.I))
     )
     name = session.regular_class.name
-    class_stated = any(
+    levels = set(re.findall(r"\blevel\s*([0-9]+)\b", text, re.IGNORECASE))
+    class_stated = len(levels) <= 1 and any(
         f" {_fold(label)} " in f" {_fold(text)} "
         for label in (name, name.split(" · ")[0], session.regular_class.level)
     )
@@ -153,6 +170,57 @@ def _previous_offer(db, source):
     return session
 
 
+def _booking_clause(text, quote):
+    statements = [
+        part.strip(" ,")
+        for part in re.split(r"(?<![ap]\.m\.)(?<=[.!?])\s+|[;\n]+", text, flags=re.IGNORECASE)
+        if part.strip(" ,") and not POLITE_LINE.fullmatch(part.strip(" ,"))
+    ]
+    if len(statements) != 1:
+        return None
+    clause = statements[0]
+    if quote.casefold() not in clause.casefold() or not BOOK_REQUEST.search(clause):
+        return None
+    if re.search(
+        r"\b(?:and (?:is|are|can|could|would|book|reserve)|instead of)\b", clause, re.IGNORECASE
+    ):
+        return None
+    return clause
+
+
+def _venue_matches(session, clause, class_name):
+    venue = session.regular_class.location.name
+    names = {_fold(venue), _fold(venue.split(" · ")[-1])}
+    mentions = re.findall(
+        r"\b(?:at|in)\s+(.+?)(?=\s+\b(?:on|at|in|for)\b|[,;!?]|$)",
+        clause,
+        re.IGNORECASE,
+    )
+    class_labels = {
+        _fold(class_name),
+        _fold(session.regular_class.name),
+        _fold(session.regular_class.level),
+    }
+    for mention in mentions:
+        plain = re.sub(r"\s+please[.!]?$", "", mention, flags=re.IGNORECASE)
+        if CLOCK.fullmatch(plain.rstrip(". ")) or _fold(plain) in class_labels:
+            continue
+        if _fold(plain) not in names:
+            return False
+    return True
+
+
+def _prior_trial(db, student_id):
+    return db.scalar(
+        select(SessionAction.id)
+        .where(
+            SessionAction.student_id == student_id,
+            SessionAction.kind == "trial_booking",
+        )
+        .limit(1)
+    )
+
+
 def _trial_candidate(reader, source, parsed):
     text = latest_text(source.body)
     quote = parsed.get("request_quote")
@@ -160,14 +228,15 @@ def _trial_candidate(reader, source, parsed):
         return None
     if parsed.get("accepts_offer"):
         return _previous_offer(reader.db, source) if ACCEPT.fullmatch(text) else None
-    if not BOOK_REQUEST.search(text):
+    clause = _booking_clause(text, quote)
+    if clause is None:
         return None
     day, clock = _date(parsed.get("local_date")), _local_time(parsed.get("local_time"))
     name = parsed.get("class_name")
     if day is None or clock is None or not name or not date.min.year < day.year < date.max.year:
         return None
     location = parsed.get("location_name")
-    normalized = f" {_fold(text)} "
+    normalized = f" {_fold(clause)} "
     if f" {_fold(name)} " not in normalized or (
         location and f" {_fold(location)} " not in normalized
     ):
@@ -203,7 +272,8 @@ def _trial_candidate(reader, source, parsed):
                     _fold(session.regular_class.location.name.split(" · ")[-1]),
                 }
             )
-            and _named_in_request(session, text, source.occurred_at)
+            and _named_in_request(session, clause, source.occurred_at)
+            and _venue_matches(session, clause, name)
         ):
             matches.append(session)
     return matches[0] if len(matches) == 1 else None
@@ -240,6 +310,8 @@ def gather_action(engine, state):
             issue = "Ask the student to confirm one trial class, date and start time."
             if session:
                 issue = session_booking_issue(db, student_id, session, now)
+                if _prior_trial(db, student_id):
+                    issue = "A first trial is already recorded. The teacher can review any changes."
                 student = require(db, Student, student_id)
                 if not issue and not _placement_allowed(
                     student, session, context["policy"], state.get("feedback", "")
@@ -389,15 +461,17 @@ def commit_action(db, run, proposal, body):
     if kind == "absence_notice":
         day = _date(run.interpretation.get("absence_date"))
         original, issue = match_original_session(
-            reader, student.id, day, enrolments(student, day), run.interpretation
+            reader, student.id, day, enrolments(student, day), run.interpretation, notice=source
         )
-        if issue or original.id != session.id or not reports_absence(source, session):
+        if issue or original.id != session.id:
             conflict(
                 "The original class or enrolment changed. Regenerate the draft before approval."
             )
         if approved_absence(db, student.id, session.id):
             return
     else:
+        if _prior_trial(db, student.id):
+            conflict("A first trial is already recorded. Ask the teacher to review any changes.")
         candidate = _trial_candidate(reader, source, run.interpretation)
         if (
             candidate is None
