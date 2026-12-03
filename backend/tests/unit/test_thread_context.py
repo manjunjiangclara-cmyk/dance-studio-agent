@@ -189,3 +189,33 @@ def test_packed_bodies_fit_the_pinned_tokenizer_budget(monkeypatch):
     assert context["thread_context"]["status"] == "summarized"
     assert context["thread_context"]["source_message_ids"] == ["recent", "latest"]
     assert sum(tokenizer.count(body) for body in bodies) <= thread_context.BODY_BUDGET
+
+
+@pytest.mark.parametrize("reply", ["Thanks, option 2.", "Option 2 from your first email."])
+def test_brief_ordinal_with_greeting_or_reference_recovers_the_offer(reply):
+    messages = [
+        message("offer", "1) Thursday at 6 pm. 2) Saturday at 4 pm.", "teacher_response"),
+        message("filler", "Filler " * 6500),
+        message("source", reply),
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["thread_context"]["option_source_message_id"] == "offer"
+
+
+def test_several_ordinals_in_the_same_request_require_confirmation():
+    messages = [
+        message("offer", "1) Thursday at 6 pm. 2) Saturday at 4 pm.", "teacher_response"),
+        message("source", "Can I book the first or second option?"),
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["thread_context"]["warning"] == thread_context.CONTEXT_WARNING
+
+
+def test_quote_only_reply_does_not_restore_duplicate_body():
+    messages = [
+        message("offer", "Thursday at 6 pm is available.", "teacher_response"),
+        message("source", "> Thursday at 6 pm is available.\nSent from my iPhone"),
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["source"]["body"] == ""
+    assert context["thread_context"]["warning"] == thread_context.EMPTY_WARNING

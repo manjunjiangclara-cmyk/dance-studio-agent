@@ -24,6 +24,9 @@ FOLLOWUP_CHOICE = re.compile(
     r"|(?:option|slot)\s*([123])\b|第\s*([一二三123])\s*(?:個|个|項|项|堂|場|场|時段|时段)",
     re.I,
 )
+MULTIPLE_CHOICES = re.compile(
+    r"\b(?:first|second|third|last)\s+(?:or|and)\s+(?:first|second|third|last)\b", re.I
+)
 CHOICE_QUESTION = re.compile(r"\b(?:explain|describe|compare|what (?:is|does)|how does)\b", re.I)
 FIRST_EMAIL = re.compile(r"\bfirst (?:email|message|reply)\b|第一封", re.I)
 LATEST_EMAIL = re.compile(r"\b(?:latest|most recent|last) (?:email|message|reply)\b|最近一封", re.I)
@@ -55,6 +58,7 @@ REQUEST_DETAIL = re.compile(
     re.I,
 )
 CONTEXT_WARNING = "Confirm the earlier email or option before proposing a booking."
+EMPTY_WARNING = "The latest email contains no new request after removing repeated text."
 OVERSIZED_WARNING = (
     "The latest email exceeds the drafting limit. Read the full email before replying."
 )
@@ -94,26 +98,32 @@ def _without_repeated_quotes(body: str, earlier: list[str]) -> str:
     return "\n".join(retained).strip()
 
 
-def _has_slot(text: str) -> bool:
-    return bool(
-        CALENDAR_DATE.search(text) or (OPTION_SLOT.search(text) and CLOCK_TIME.search(text))
-    )
+def _slot(text: str) -> tuple[str, str] | None:
+    day = CALENDAR_DATE.search(text) or OPTION_SLOT.search(text)
+    start = CLOCK_TIME.search(text)
+    if day and start:
+        return day[0].casefold(), start[0].casefold().replace(" ", "")
+    return None
 
 
 def _option_count(body: str) -> int:
     markers = list(OPTION_MARKER.finditer(body))
     if markers:
+        slots = set()
         for index, marker in enumerate(markers):
             end = markers[index + 1].start() if index + 1 < len(markers) else len(body)
-            if int(marker[1]) != index + 1 or not _has_slot(body[marker.end() : end]):
+            slot = _slot(body[marker.end() : end])
+            if int(marker[1]) != index + 1 or slot is None or slot in slots:
                 return 0
-        return len(markers)
+            slots.add(slot)
+        return len(slots)
     if not REQUEST_DETAIL.search(body):
         return 0
     options = re.split(r"\s+or\s+|或者", body, flags=re.I)
-    if len(options) > 1 and all(_has_slot(part) for part in options):
-        return len(options)
-    return int(_has_slot(body))
+    slots = {_slot(part) for part in options}
+    if None not in slots:
+        return len(slots)
+    return int(_slot(body) is not None)
 
 
 def _excerpt(message: dict, prefix, limit: int) -> str:
@@ -145,26 +155,45 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
 
     normalized, cleaned = [], []
     for message in messages:
-        body = _without_repeated_quotes(message["body"], normalized) or message["body"]
+        body = _without_repeated_quotes(message["body"], normalized)
         cleaned.append({**message, "body": body})
         normalized.append(_normalize(body))
 
     source = next(message for message in cleaned if message["id"] == source_id)
-    prior = [message for message in cleaned if message["id"] != source_id]
+    prior = [message for message in cleaned if message["id"] != source_id and message["body"]]
     sizes = {message["id"]: count(message["body"]) for message in cleaned}
     oversized = sizes[source_id] > BODY_BUDGET
     compact = sum(sizes.values()) > BODY_BUDGET
-    warning = OVERSIZED_WARNING if oversized else None
+    warning = OVERSIZED_WARNING if oversized else EMPTY_WARNING if not source["body"] else None
     priority = []
     option_source_id = None
-    if not oversized and (choice := FOLLOWUP_CHOICE.search(source["body"])):
-        shorthand = re.sub(r"[, ]+please$", "", source["body"].strip(" .!?。！？"), flags=re.I)
-        adopting_choice = FOLLOWUP_CHOICE.fullmatch(shorthand) or (
-            CHOICE_REQUEST.search(source["body"]) and not CHOICE_QUESTION.search(source["body"])
+    source_body = source["body"]
+    choice = FOLLOWUP_CHOICE.search(source_body) if not oversized else None
+    if choice:
+        before = source_body[: choice.start()].strip(" ,.!?。！？")
+        after = source_body[choice.end() :].strip(" ,.!?。！？")
+        shorthand = before.casefold() in {"", "thanks", "thank you"} and (
+            after.casefold() in {"", "please"}
+            or (
+                after.casefold().startswith("from ")
+                and (FIRST_EMAIL.search(after) or LATEST_EMAIL.search(after))
+            )
+        )
+        adopting_choice = shorthand or (
+            CHOICE_REQUEST.search(source_body) and not CHOICE_QUESTION.search(source_body)
         )
     else:
         adopting_choice = False
-    if adopting_choice:
+    if (
+        choice
+        and adopting_choice
+        and (
+            MULTIPLE_CHOICES.search(source_body)
+            or FOLLOWUP_CHOICE.search(source_body, choice.end())
+        )
+    ):
+        warning = CONTEXT_WARNING
+    elif choice and adopting_choice:
         ordinal = next(value for value in choice.groups() if value).lower()
         required = {"first": 1, "1": 1, "一": 1, "third": 3, "3": 3, "三": 3}.get(ordinal, 2)
         replies = [(m, _option_count(m["body"])) for m in prior if m["kind"] == "teacher_response"]
@@ -204,7 +233,7 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
     if oversized:
         source = {**source, "body": prefix(source["body"], BODY_BUDGET)}
     elif not compact:
-        visible.update(sizes)
+        visible.update(message["id"] for message in prior)
     else:
         remaining = BODY_BUDGET - sizes[source_id]
         for message in priority:
