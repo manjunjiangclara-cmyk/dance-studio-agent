@@ -22,11 +22,11 @@ CHOICE_REQUEST = re.compile(
 FOLLOWUP_CHOICE = re.compile(
     r"\b(first|second|third|last)\s+"
     r"(?:option|slot|time slot|time(?=\s+you\s+(?:offered|suggested|mentioned))"
-    r"|session|one(?![-\s]+off\b))\b"
+    r"|session|one(?![\s\u2010\u2011-]+off\b))\b"
     r"|(?:option|slot)\s*([123])\b|第\s*([一二三123])\s*(?:個|个|項|项|堂|場|场|時段|时段)",
     re.I,
 )
-FIRST_PERSON_POSSESSIVE = re.compile(r"\b(?:my|our)\s+$", re.I)
+FIRST_PERSON_POSSESSIVE = re.compile(r"\b(?:my|our)\s+(?:very\s+)?$", re.I)
 MULTIPLE_CHOICES = re.compile(
     r"\b(?:first|second|third|last)\s+(?:or|and)\s+(?:first|second|third|last)\b", re.I
 )

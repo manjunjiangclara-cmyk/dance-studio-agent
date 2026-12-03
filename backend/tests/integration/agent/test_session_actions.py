@@ -184,7 +184,16 @@ def configure_trial(model):
     )
 
 
-@pytest.mark.parametrize("request_wording", ["first trial", "first session", "first one-off class"])
+@pytest.mark.parametrize(
+    "request_wording",
+    [
+        "first trial",
+        "first session",
+        "very first session",
+        "first one-off class",
+        "first one‑off class",
+    ],
+)
 def test_trial_approval_adds_only_one_dated_membership(
     rig, trial_request, db_engine, request_wording
 ):
