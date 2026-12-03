@@ -1068,7 +1068,7 @@ function ConversationMessage({
           {message.kind === "student_email"
             ? studentName
             : message.kind === "teacher_response"
-              ? "Reviewed response"
+              ? "Reviewed response · delivery unconfirmed"
               : message.kind === "assistant_draft"
                 ? "Generated draft"
                 : "Staff note"}
@@ -1276,6 +1276,14 @@ function ReviewDetail({ id }: { id: string }) {
   const sourceMessage = messages.find(
     (row) => row.id === run.source_message_id,
   );
+  const threadContext = run.draft_details.thread_context;
+  const draftSourceIds = new Set([
+    ...(threadContext?.source_message_ids ?? []),
+    ...(threadContext?.summary_source_message_ids ?? []),
+  ]);
+  const summarySourceIds = new Set(threadContext?.summary_source_message_ids ?? []);
+  const recoveredSourceIds = new Set(threadContext?.recovered_message_ids ?? []);
+  const contextMessages = messages.filter((row) => draftSourceIds.has(row.id));
   const historyCount = messages.filter(
     (row) => row.id !== run.source_message_id,
   ).length;
@@ -1793,6 +1801,39 @@ function ReviewDetail({ id }: { id: string }) {
                     studentName={student.display_name}
                   />
                 ))}
+            </div>
+          </details>
+        )}
+        {threadContext && contextMessages.length > 0 && (
+          <details className="panel response-support">
+            <summary>Email context used for this draft</summary>
+            {threadContext.status === "needs_confirmation" && (
+              <p>Read the original emails and confirm the request before replying.</p>
+            )}
+            <div className="source-links">
+              {contextMessages.map((row) => (
+                <a
+                  href={`#message-${row.id}`}
+                  key={row.id}
+                  onClick={() => {
+                    if (row.id !== run.source_message_id && historyRef.current)
+                      historyRef.current.open = true;
+                  }}
+                >
+                  {row.id === run.source_message_id
+                    ? "Student request"
+                    : row.kind === "teacher_response"
+                      ? "Reviewed response · delivery unconfirmed"
+                      : "Student email"}
+                  {" · "}{timeLabel(row.occurred_at)}
+                  {summarySourceIds.has(row.id)
+                    ? " · Excerpt"
+                    : recoveredSourceIds.has(row.id)
+                      ? " · Earlier original"
+                      : ""}
+                  <ArrowUpRight size={12} />
+                </a>
+              ))}
             </div>
           </details>
         )}
