@@ -219,3 +219,24 @@ def test_quote_only_reply_does_not_restore_duplicate_body():
     context = thread_context.prepare_thread_context(messages, "source")
     assert context["source"]["body"] == ""
     assert context["thread_context"]["warning"] == thread_context.EMPTY_WARNING
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "I want to book a trial class for the first time. What should I bring?",
+        "I'd like to book a trial for the first time, please.",
+    ],
+)
+def test_first_time_trial_is_not_an_ordinal_offer_reply(body):
+    context = thread_context.prepare_thread_context([message("source", body)], "source")
+    assert context["thread_context"]["status"] == "complete"
+
+
+def test_second_time_slot_still_recovers_the_offer():
+    messages = [
+        message("offer", "1) Thursday at 6 pm. 2) Saturday at 4 pm.", "teacher_response"),
+        message("source", "I can do the second time slot."),
+    ]
+    context = thread_context.prepare_thread_context(messages, "source")
+    assert context["thread_context"]["option_source_message_id"] == "offer"

@@ -20,7 +20,8 @@ CHOICE_REQUEST = re.compile(
     re.I,
 )
 FOLLOWUP_CHOICE = re.compile(
-    r"\b(first|second|third|last)\s+(?:option|slot|time|session|one)\b"
+    r"\b(first|second|third|last)\s+"
+    r"(?:option|slot|time slot|time(?=\s+you\s+(?:offered|suggested|mentioned))|session|one)\b"
     r"|(?:option|slot)\s*([123])\b|第\s*([一二三123])\s*(?:個|个|項|项|堂|場|场|時段|时段)",
     re.I,
 )
