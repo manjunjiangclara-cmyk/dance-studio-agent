@@ -200,7 +200,10 @@ def _registered_target_matches(request, source, target):
     if request["time"]:
         requested = re.sub(r"\s+", "", request["time"]).casefold()
         fmt = "%I:%M%p" if ":" in requested else "%I%p"
-        if target_start.time() != datetime.strptime(requested, fmt).time():
+        try:
+            if target_start.time() != datetime.strptime(requested, fmt).time():
+                return False
+        except ValueError:
             return False
     return True
 
@@ -606,7 +609,7 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
     date_conflict = change is not None and not _matches_date_change(change, preferred, weekday)
     if date_conflict:
         warnings.append("The interpreted makeup date differs from the latest email.")
-    registered_request = _registered_request(source.body) if registered else None
+    registered_request = (_registered_request(source.body) or change) if registered else None
     requested_class = parsed.get("preferred_class_name")
     requested_time_text = parsed.get("preferred_time")
     requested_time = _local_time(requested_time_text)
@@ -945,7 +948,9 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
     ):
         conflict("The proposed date differs from the latest student email.")
 
-    request = _registered_request(source.body) if verified.get("registered_notice") else None
+    request = (
+        (_registered_request(source.body) or change) if verified.get("registered_notice") else None
+    )
     if request and not _registered_target_matches(request, source, target):
         conflict("The proposed date or time differs from the latest student email.")
 

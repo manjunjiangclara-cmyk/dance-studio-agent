@@ -45,7 +45,11 @@ from studio_copilot.persistence.models import (
 
 ACTION_FLOWS = {"absence_notice", "trial_booking"}
 MONTHS = "|".join(month_name[1:])
-POLITE_LINE = re.compile(r"(?:hi|hello|thanks|thank you)[ ,.!]*", re.IGNORECASE)
+WEEKDAYS = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+POLITE_LINE = re.compile(
+    r"(?:(?:hi|hello|dear)(?: [a-z'-]+){0,4},|(?:hi|hello|thanks|thank you)[ ,.!]*)",
+    re.IGNORECASE,
+)
 
 
 def _details(session):
@@ -103,7 +107,7 @@ def _named_in_request(session, text, reference_at):
     days_ahead = (start.date() - local_reference).days
     explicit_dates = set(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", text))
     written_dates = re.findall(
-        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + MONTHS + r")(?:\s+(\d{4}))?\b",
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + MONTHS + r")(?:(?:,\s*|\s+)(\d{4}))?\b",
         text,
         re.IGNORECASE,
     )
@@ -113,6 +117,9 @@ def _named_in_request(session, text, reference_at):
         or (year and int(year) != start.year)
         for day, month, year in written_dates
     ):
+        return False
+    weekdays = {value.casefold() for value in re.findall(rf"\b({WEEKDAYS})\b", text, re.I)}
+    if weekdays and weekdays != {start.strftime("%A").casefold()}:
         return False
     if not (explicit_dates or written_dates) and re.search(r"\bnext\s+", text, re.I):
         return False
@@ -162,7 +169,7 @@ def _previous_offer(db, source):
         return None
     run = db.scalar(select(AgentRun).where(AgentRun.approved_response_id == reply.id))
     offer = run.draft_details.get("trial_offer") if run else None
-    if not offer:
+    if not offer or run.draft_details.get("body") != reply.body:
         return None
     session = db.get(ClassSession, UUID(offer["id"]))
     if session is None or offer != _details(session) or _offer_text(session) not in reply.body:
@@ -172,18 +179,16 @@ def _previous_offer(db, source):
 
 def _booking_clause(text, quote):
     statements = [
-        part.strip(" ,")
+        part.strip()
         for part in re.split(r"(?<![ap]\.m\.)(?<=[.!?])\s+|[;\n]+", text, flags=re.IGNORECASE)
-        if part.strip(" ,") and not POLITE_LINE.fullmatch(part.strip(" ,"))
+        if part.strip() and not POLITE_LINE.fullmatch(part.strip())
     ]
     if len(statements) != 1:
         return None
     clause = statements[0]
     if quote.casefold() not in clause.casefold() or not BOOK_REQUEST.search(clause):
         return None
-    if re.search(
-        r"\b(?:and (?:is|are|can|could|would|book|reserve)|instead of)\b", clause, re.IGNORECASE
-    ):
+    if re.search(r"\b(?:and|instead of)\b", clause, re.IGNORECASE):
         return None
     return clause
 
@@ -196,6 +201,12 @@ def _venue_matches(session, clause, class_name):
         clause,
         re.IGNORECASE,
     )
+    for clock in CLOCK.finditer(clause):
+        suffix = re.match(r"\s*,\s*(?:at\s+|in\s+)?([^;!?]+)", clause[clock.end() :], re.I)
+        if suffix:
+            qualifier = _fold(suffix[1]).removesuffix(" please")
+            if qualifier and qualifier != "please" and qualifier not in names:
+                return False
     class_labels = {
         _fold(class_name),
         _fold(session.regular_class.name),

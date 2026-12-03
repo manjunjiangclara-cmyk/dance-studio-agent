@@ -179,6 +179,10 @@ def test_trial_approval_adds_only_one_dated_membership(rig, trial_request, db_en
         "Please book my Level 1 trial on 2027-02-11 at 6 pm. Is Level 2 available?",
         "Please book my Level 2 trial on 2027-02-11 at 6 pm at Northcote.",
         "Please book my Level 2 trial on 11 February 2028 at 6 pm.",
+        "Please book my Level 2 trial on 11 February, 2028 at 6 pm.",
+        "Please book my Level 2 trial on Friday 2027-02-11 at 6 pm.",
+        "Please book a Level 2 and Tap trial on 2027-02-11 at 6 pm.",
+        "Please book my Level 2 trial on 2027-02-11 at 6 pm, Northcote.",
     ],
 )
 def test_trial_without_single_explicit_consent_has_no_proposal(rig, trial_request, db_engine, body):
@@ -254,7 +258,10 @@ def test_trial_and_makeup_compete_for_the_last_place(rig, scenario, trial_reques
         )
 
 
-def test_short_acceptance_reuses_the_last_verified_trial_offer(rig, trial_request, db_engine):
+@pytest.mark.parametrize("edited", [False, True])
+def test_short_acceptance_reuses_only_an_unedited_verified_trial_offer(
+    rig, trial_request, db_engine, edited
+):
     configure_trial(rig[1])
     rig[1].interpret_trial = lambda context: TrialInterpretation(
         request_summary="Accept trial",
@@ -273,10 +280,11 @@ def test_short_acceptance_reuses_the_last_verified_trial_offer(rig, trial_reques
         target = db.get(ClassSession, trial_request["session"])
         base = datetime.now(UTC)
         first.created_at = base - timedelta(minutes=3)
+        offer = _offer_text(target)
         reply = Message(
             conversation_id=first.conversation_id,
             kind="teacher_response",
-            body=_offer_text(target),
+            body=offer + "\nThat offer has been withdrawn." if edited else offer,
             created_at=base - timedelta(minutes=2),
             occurred_at=first.occurred_at + timedelta(hours=1),
         )
@@ -289,7 +297,7 @@ def test_short_acceptance_reuses_the_last_verified_trial_offer(rig, trial_reques
                 approved_response_id=reply.id,
                 status="approved",
                 policy_snapshot={},
-                draft_details={"trial_offer": _details(target)},
+                draft_details={"trial_offer": _details(target), "body": offer},
             )
         )
         acceptance = Message(
@@ -303,6 +311,9 @@ def test_short_acceptance_reuses_the_last_verified_trial_offer(rig, trial_reques
         db.flush()
         request = {**trial_request, "source": acceptance.id}
     run = start(rig, request)
+    if edited:
+        assert not run["draft_details"].get("action_proposal")
+        return
     assert run["draft_details"]["action_proposal"]["session"]["id"] == str(trial_request["session"])
     result = review(rig[0], run, "approve")
     assert result.status_code == 200, result.text
