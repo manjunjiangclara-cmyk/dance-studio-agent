@@ -6,8 +6,28 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from studio_copilot.administration.service import conflict, require
-from studio_copilot.agent.makeup import revalidate_makeup
+from studio_copilot.agent.makeup import overlapping_session, revalidate_makeup
 from studio_copilot.persistence.models import AgentRun, ClassSession, Conversation, StudioClass
+
+
+def session_booking_issue(db, student_id, session, now):
+    if session.starts_at <= now:
+        return "Only a future dated session can be booked."
+    if student_id in session.students:
+        return "The student is already in this session's student list."
+    if len(session.students) >= session.capacity:
+        return "The selected session has no remaining capacity."
+    if overlapping_session(db, student_id, session):
+        return "The student is already assigned to an overlapping session."
+    return None
+
+
+def add_session_member(db, student_id, session):
+    """Run with the student, class and dated session already locked."""
+    if issue := session_booking_issue(db, student_id, session, datetime.now(UTC)):
+        conflict(issue)
+    session.students.append(student_id)
+    db.flush()
 
 
 def create_booking(db: Session, run: AgentRun, session_id: UUID) -> ClassSession:
@@ -16,12 +36,5 @@ def create_booking(db: Session, run: AgentRun, session_id: UUID) -> ClassSession
     require(db, StudioClass, target.class_id, lock=True)
     target = require(db, ClassSession, session_id, lock=True)
     conversation = require(db, Conversation, run.conversation_id)
-    if target.starts_at <= datetime.now(UTC):
-        conflict("Only a future dated session can be booked.")
-    if conversation.student_id in target.students:
-        conflict("The student is already in this session's student list.")
-    if len(target.students) >= target.capacity:
-        conflict("The selected session has no remaining capacity.")
-    target.students.append(conversation.student_id)
-    db.flush()
+    add_session_member(db, conversation.student_id, target)
     return target

@@ -18,6 +18,7 @@ from studio_copilot.agent.proposals import (
     legacy_confirmation_body,
 )
 from studio_copilot.agent.question_resolutions import require_resolved_questions
+from studio_copilot.agent.session_actions import commit_action
 from studio_copilot.agent.thread_context import prepare_thread_context
 from studio_copilot.agent.tools import enrolments
 from studio_copilot.bookings.service import create_booking
@@ -343,6 +344,9 @@ class WorkflowStore:
                         if current != snapshot:
                             conflict("The confirmed makeup changed. Regenerate the schedule reply.")
                 require_resolved_questions(run)
+                if action := run.draft_details.get("action_proposal"):
+                    draft = require(db, Message, run.draft_message_id)
+                    commit_action(db, run, action, draft.body if body is None else body)
                 proposal = run.draft_details.get("booking_session_id")
                 if proposal:
                     draft = require(db, Message, run.draft_message_id)
@@ -427,7 +431,15 @@ class WorkflowStore:
                 return None
             conversation = require(db, Conversation, run.conversation_id)
             return _confirmed_booking(
-                db, conversation.student_id, run.draft_details.get("booking_session_id")
+                db,
+                conversation.student_id,
+                run.draft_details.get("booking_session_id")
+                or (
+                    run.draft_details["action_proposal"]["session"]["id"]
+                    if (run.draft_details.get("action_proposal") or {}).get("kind")
+                    == "trial_booking"
+                    else None
+                ),
             )
 
     def approved_response(self, run_id: str) -> str:
@@ -435,19 +447,20 @@ class WorkflowStore:
             run = require(db, AgentRun, UUID(run_id))
             return require(db, Message, run.approved_response_id).body
 
-    def remember_approval(self, run_id: str, memory: ReviewedMemory) -> None:
+    def remember_approval(self, run_id: str, memory: ReviewedMemory | None) -> None:
         with Session(self.engine) as db, db.begin():
             run = _active_run(db, run_id)
-            conversation = require(db, Conversation, run.conversation_id)
-            student = require(db, Student, conversation.student_id, lock=True)
-            _save_memory(
-                db,
-                student,
-                conversation.id,
-                run.approved_response_id,
-                memory.request_summary,
-                memory.enduring_preferences,
-                approved=True,
-                request_source_id=run.source_message_id,
-            )
+            if memory is not None:
+                conversation = require(db, Conversation, run.conversation_id)
+                student = require(db, Student, conversation.student_id, lock=True)
+                _save_memory(
+                    db,
+                    student,
+                    conversation.id,
+                    run.approved_response_id,
+                    memory.request_summary,
+                    memory.enduring_preferences,
+                    approved=True,
+                    request_source_id=run.source_message_id,
+                )
             run.status, run.error = "approved", None

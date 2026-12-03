@@ -1010,11 +1010,11 @@ def test_trial_requires_clear_consent_and_a_single_matching_session(demo, email)
     assert "automatic_approval" not in ledger.execute(run["token"], "evidence")
 
 
-def test_full_fictional_trial_does_not_auto_book(demo):
+def test_full_fictional_trial_does_not_auto_book(demo, monkeypatch):
     ledger, model = demo
     _trial_model(model)
     session = selected_saturday(ledger.records.data, "Level 1")
-    session["capacity"] = len(session["students"])
+    monkeypatch.setitem(session, "capacity", len(session["students"]))
     run = ledger.create_walkthrough(
         str(uuid4()), "new", "Please book the Level 1 trial on Saturday at 4 pm in Brunswick."
     )

@@ -5,30 +5,19 @@ from zoneinfo import ZoneInfo
 
 from studio_copilot.agent.contracts import Draft
 from studio_copilot.agent.proposals import confirmation_body
+from studio_copilot.agent.trial_language import (
+    ACCEPT,
+    BOOK_REQUEST,
+    CONDITIONAL,
+    OFFER,
+)
+from studio_copilot.agent.trial_language import (
+    TRIAL as TRIAL,
+)
+from studio_copilot.agent.trial_language import (
+    latest_text as latest_text,
+)
 
-TRIAL = re.compile(r"\btrial\b", re.IGNORECASE)
-BOOK_REQUEST = re.compile(
-    r"(?:^|[.!?\n]\s+)(?:(?:yes|hi|hello)[, ]+)?"
-    r"(?:please\s+(?:book|reserve)|(?:can|could|would) you\s+(?:book|reserve)|"
-    r"(?:book|reserve)\s+(?:me|my place|my trial)|"
-    r"i(?:['’]d like| would like| want) to (?:book|reserve))\b",
-    re.IGNORECASE,
-)
-CONDITIONAL = re.compile(
-    r"\b(?:no|not|don['’]t|do not|cannot|can['’]t|if|unless|but|instead|or|might|"
-    r"before|maybe|how much|price|cost|fees?|whenever|ongoing|full term)\b",
-    re.IGNORECASE,
-)
-ACCEPT = re.compile(
-    r"(?:yes[,\s]+)?(?:please\s+)?(?:book (?:it|me in)|go ahead|please)"
-    r"(?:[.! ]+thank(?:s| you))?[.! ]*",
-    re.IGNORECASE,
-)
-OFFER = re.compile(
-    r"\b(?:would you like|if you(?:['’]d| would) like|shall i)\b"
-    r"[^.!?\n]{0,85}\b(?:book|reserve|join|try)\b",
-    re.IGNORECASE,
-)
 LEVEL = re.compile(r"\blevel\s*([123])\b", re.IGNORECASE)
 CLOCK = re.compile(r"\b(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])\.?m\.?\b", re.IGNORECASE)
 TIME_RANGE = re.compile(
@@ -43,18 +32,6 @@ CALENDAR = re.compile(
 )
 ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-
-
-def latest_text(body):
-    lines = []
-    for line in body.splitlines():
-        if re.fullmatch(r"\s*On .+ wrote:\s*", line, re.I) or re.match(
-            r"\s*(?:From:|--+\s*(?:Original Message|Forwarded message))", line, re.I
-        ):
-            break
-        if not line.lstrip().startswith(">"):
-            lines.append(line)
-    return "\n".join(lines).strip()
 
 
 def _local_start(session):

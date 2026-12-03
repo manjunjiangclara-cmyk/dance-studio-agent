@@ -21,10 +21,12 @@ CHOICE_REQUEST = re.compile(
 )
 FOLLOWUP_CHOICE = re.compile(
     r"\b(first|second|third|last)\s+"
-    r"(?:option|slot|time slot|time(?=\s+you\s+(?:offered|suggested|mentioned))|session|one)\b"
+    r"(?:option|slot|time slot|time(?=\s+you\s+(?:offered|suggested|mentioned))"
+    r"|session|one(?![-\s]+off\b))\b"
     r"|(?:option|slot)\s*([123])\b|第\s*([一二三123])\s*(?:個|个|項|项|堂|場|场|時段|时段)",
     re.I,
 )
+FIRST_PERSON_POSSESSIVE = re.compile(r"\b(?:my|our)\s+$", re.I)
 MULTIPLE_CHOICES = re.compile(
     r"\b(?:first|second|third|last)\s+(?:or|and)\s+(?:first|second|third|last)\b", re.I
 )
@@ -169,7 +171,17 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
     priority = []
     option_source_id = None
     source_body = source["body"]
-    choice = FOLLOWUP_CHOICE.search(source_body) if not oversized else None
+    choices = []
+    if not oversized:
+        choices = [
+            match
+            for match in FOLLOWUP_CHOICE.finditer(source_body)
+            if not (
+                match[0].casefold().split() == ["first", "session"]
+                and FIRST_PERSON_POSSESSIVE.search(source_body[: match.start()])
+            )
+        ]
+    choice = choices[0] if choices else None
     if choice:
         before = source_body[: choice.start()].strip(" ,.!?。！？")
         after = source_body[choice.end() :].strip(" ,.!?。！？")
@@ -185,14 +197,7 @@ def prepare_thread_context(messages: list[dict], source_id: str) -> dict:
         )
     else:
         adopting_choice = False
-    if (
-        choice
-        and adopting_choice
-        and (
-            MULTIPLE_CHOICES.search(source_body)
-            or FOLLOWUP_CHOICE.search(source_body, choice.end())
-        )
-    ):
+    if choice and adopting_choice and (len(choices) > 1 or MULTIPLE_CHOICES.search(source_body)):
         warning = CONTEXT_WARNING
     elif choice and adopting_choice:
         ordinal = next(value for value in choice.groups() if value).lower()
