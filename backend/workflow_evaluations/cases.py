@@ -37,6 +37,7 @@ class Expectation(BaseModel):
     required_any_text: list[str] = []
     forbid_specific_amounts: bool = False
     absence_verified: bool | None = None
+    original_absence_notice: bool = False
     existing_makeup: Literal["thursday", "saturday"] | None = None
     attendance_status: Literal["attended", "absent", "unknown"] | None = None
     option_contains: list[Literal["thursday", "saturday"]] = []
@@ -102,6 +103,16 @@ class EmailStep(BaseModel):
     received_before_absence: bool = False
     thread: str = Field(default="main", pattern=r"^[a-z][a-z0-9_-]{0,31}$")
     approve_after: bool = False
+    thread_context_status: Literal["summarized", "needs_confirmation"] | None = None
+    recovered_history: list[int] = Field(default_factory=list)
+
+
+class HistoricalMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["student_email", "teacher_response"]
+    body: str = Field(min_length=1)
+    repeat: int = Field(default=1, ge=1, le=2000)
 
 
 class ChecklistAnswer(BaseModel):
@@ -123,6 +134,7 @@ class Scenario(BaseModel):
         "normal", "no_sessions", "no_enrolments", "late_notice", "full", "past_absence"
     ] = "normal"
     setup: ScenarioSetup
+    history: list[HistoricalMessage] = Field(default_factory=list)
     emails: list[EmailStep] = Field(min_length=1, max_length=5)
     review: Literal[
         "none",
@@ -145,6 +157,17 @@ class Scenario(BaseModel):
             raise ValueError("answer_checklist requires checklist_answer, and vice versa")
         if self.emails[-1].approve_after:
             raise ValueError("Use the scenario review for the final email")
+        if self.history and self.sender != "known":
+            raise ValueError("Seeded thread history requires a known sender")
+        for step in self.emails:
+            if step.recovered_history and (
+                step.thread != "main"
+                or step.thread_context_status is None
+                or any(
+                    not 1 <= position <= len(self.history) for position in step.recovered_history
+                )
+            ):
+                raise ValueError("Recovered history must reference 1-based main thread messages")
         return self
 
 

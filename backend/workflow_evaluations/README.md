@@ -25,6 +25,10 @@ uv run --env-file .env python -m workflow_evaluations.evaluate --live \
 uv run --env-file .env python -m workflow_evaluations.evaluate --live \
   --case enquiry_checklist_answer_redraft
 
+# Evaluate long-thread recovery and the missing-option guard.
+uv run --env-file .env python -m workflow_evaluations.evaluate --live \
+  --case long_thread_recovers_second_option --case long_thread_missing_second_option
+
 # Run all scenarios.
 uv run --env-file .env python -m workflow_evaluations.evaluate --live
 ```
@@ -59,6 +63,13 @@ approval. Each intake and review is checked against its immediately preceding
 database state. The top-level `review` still applies to the final email.
 `expect.existing_makeup` checks the previously booked session and its evidence
 reference. Omit `flow` or `intents` when the outcome can be valid under multiple routes.
+
+The long-thread cases seed the same synthetic historical messages before making
+the current email request. `thread_context_status` grades the saved draft's
+context status, and `recovered_history` lists 1-based historical originals that
+must reach the model. To run the same cases against a pre-compaction checkout,
+use this evaluation harness and dataset with `--baseline`. It grades the usual
+draft and business outcomes and expects full model-visible history.
 
 Edit `scenarios.json` to add inputs, fixtures, expected fields, and review actions.
 `{absence_date}`, `{thursday_date}`, and `{saturday_date}` expand to fixture dates.

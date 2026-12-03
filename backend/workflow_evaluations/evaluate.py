@@ -31,6 +31,11 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--live", action="store_true", help="Run paid calls to OPENAI_MODEL.")
     parser.add_argument(
+        "--baseline",
+        action="store_true",
+        help="Grade behavior without requiring compact-thread metadata.",
+    )
+    parser.add_argument(
         "--case", action="append", default=[], help="Select a scenario ID; repeatable."
     )
     parser.add_argument(
@@ -77,7 +82,7 @@ def main(argv=None) -> int:
                 # Migrate the isolated schema before constructing a model client.
                 with isolated_database(url) as engine:
                     model = MeasuredModel(args.max_calls_per_case)
-                    result = run_scenario(engine, scenario, model)
+                    result = run_scenario(engine, scenario, model, baseline=args.baseline)
             except Exception as error:
                 result = {
                     "case": scenario.id,
@@ -92,6 +97,7 @@ def main(argv=None) -> int:
             result["repeat"] = repeat
             results.append(result)
             report = build_report(results, os.environ["OPENAI_MODEL"], dataset_hash)
+            report["baseline"] = args.baseline
             output.write_text(json.dumps(report, indent=2, default=str) + "\n")
             failed = [c["name"] for c in result["checks"] if not c["passed"]]
             status = "PASS" if result["passed"] else "FAIL"

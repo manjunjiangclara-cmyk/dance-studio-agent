@@ -3,7 +3,7 @@
 import json
 import re
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
 from uuid import UUID
@@ -170,6 +170,14 @@ class MemoryObserver:
             {
                 "source_id": context["source"]["id"],
                 "history_ids": [message["id"] for message in context["history"]],
+                "approved_replies": {
+                    message["id"]: message["delivery"]
+                    for message in context.get("approved_replies", [])
+                },
+                "summary_ids": sorted(
+                    {item["message_id"] for item in context.get("thread_summary", [])}
+                ),
+                "thread_context": context.get("thread_context"),
                 "memory_threads": sorted(
                     set(memory.get("requests", {}))
                     | {
@@ -430,7 +438,94 @@ def grade_run(run: dict, expectation, fixture: dict) -> list[dict]:
     return checks
 
 
-def run_scenario(engine, scenario: Scenario, model) -> dict:
+def _seed_thread_history(engine, history, fixture):
+    if not history:
+        return []
+    with Session(engine) as db, db.begin():
+        conversation = Conversation(
+            student_id=UUID(fixture["student_id"]),
+            subject="Synthetic studio question",
+            thread_id=f"workflow-eval:{fixture['known_sender']}:main",
+        )
+        db.add(conversation)
+        db.flush()
+        start = datetime.now(UTC) - timedelta(days=1)
+        messages = [
+            Message(
+                conversation_id=conversation.id,
+                kind=item.kind,
+                body="\n".join([item.body.format_map(fixture["dates"])] * item.repeat),
+                occurred_at=start + timedelta(seconds=index),
+            )
+            for index, item in enumerate(history)
+        ]
+        db.add_all(messages)
+        db.flush()
+        return [(str(message.id), message.kind) for message in messages]
+
+
+def _grade_thread_context(check, prefix, step, context, run, sources, replies, seeded, *, baseline):
+    source_id = run["source_message_id"]
+    expected_status = (None if baseline else step.thread_context_status) or "complete"
+    notes = run.get("draft_details", {}).get("thread_context") or {}
+    if step.thread_context_status and not baseline:
+        check(prefix + "review_context_status", notes.get("status"), expected_status)
+        check(
+            prefix + "review_includes_current_email",
+            source_id in notes.get("source_message_ids", []),
+            True,
+        )
+        check(prefix + "review_has_summary", bool(notes.get("summary_source_message_ids")), True)
+        recovered = [seeded[position - 1][0] for position in step.recovered_history]
+        check(
+            prefix + "review_recovered_originals",
+            sorted(set(recovered) - set(notes.get("recovered_message_ids", []))),
+            [],
+        )
+    allowed_ids = set(sources) | set(replies)
+    for field in ("source_message_ids", "summary_source_message_ids", "recovered_message_ids"):
+        check(prefix + "review_scope:" + field, sorted(set(notes.get(field, [])) - allowed_ids), [])
+    # A guarded draft may skip the model when thread evidence is insufficient.
+    if expected_status == "needs_confirmation":
+        check(prefix + "no_model_routing_without_evidence", bool(context), False)
+        return
+    check(prefix + "model_source", context.get("source_id"), source_id)
+    visible_history = context.get("history_ids", [])
+    visible_replies = context.get("approved_replies", {})
+    if expected_status == "complete":
+        check(prefix + "model_same_thread_history", visible_history, sources)
+        check(
+            prefix + "model_approved_replies",
+            visible_replies,
+            dict.fromkeys(replies, "unconfirmed"),
+        )
+    else:
+        summary_ids = context.get("summary_ids", [])
+        check(prefix + "has_model_summary", bool(summary_ids), True)
+        check(
+            prefix + "model_summary_sources",
+            summary_ids,
+            sorted(notes.get("summary_source_message_ids", [])),
+        )
+        visible_ids = set(visible_history) | set(visible_replies)
+        check(prefix + "model_recovered_originals", sorted(set(recovered) - visible_ids), [])
+        check(
+            prefix + "model_thread_scope",
+            sorted((visible_ids | set(summary_ids)) - allowed_ids),
+            [],
+        )
+        check(prefix + "model_thread_context", context.get("thread_context"), notes)
+        check(
+            prefix + "model_reply_delivery", set(visible_replies.values()) <= {"unconfirmed"}, True
+        )
+    check(
+        prefix + "model_no_other_thread_memory",
+        sorted(set(context.get("memory_threads", [])) - {run["conversation_id"]}),
+        [],
+    )
+
+
+def run_scenario(engine, scenario: Scenario, model, *, baseline=False) -> dict:
     started = monotonic()
     result = {
         "case": scenario.id,
@@ -465,7 +560,9 @@ def run_scenario(engine, scenario: Scenario, model) -> dict:
             )
         )
         fixture = seed_studio(engine, scenario.fixture, scenario.setup)
-        fixture["source_message_ids"] = []
+        seeded = _seed_thread_history(engine, scenario.history, fixture)
+        fixture["source_message_ids"] = [key for key, kind in seeded if kind == "student_email"]
+        result["seeded_history"] = seeded
         fixture["policy_path"] = str(policy_file)
         result["fixture"] = fixture
         observer = MemoryObserver(engine, model, result)
@@ -474,8 +571,11 @@ def run_scenario(engine, scenario: Scenario, model) -> dict:
         with TestClient(app, headers={"Authorization": "Bearer synthetic-eval-token"}) as client:
             run = None
             threads = {}
-            first_sources = {}
-            all_sources = {}
+            first_sources = (
+                {"main": fixture["source_message_ids"][0]} if fixture["source_message_ids"] else {}
+            )
+            all_sources = {"main": fixture["source_message_ids"].copy()}
+            all_replies = {"main": [key for key, kind in seeded if kind == "teacher_response"]}
             for index, step in enumerate(scenario.emails):
                 before = database_snapshot(engine)
                 previous = threads.get(step.thread)
@@ -485,7 +585,7 @@ def run_scenario(engine, scenario: Scenario, model) -> dict:
                     else fixture["known_sender"],
                     "body": step.body.format_map(fixture["dates"]),
                 }
-                if len(scenario.emails) > 1:
+                if len(scenario.emails) > 1 or seeded:
                     payload["thread_id"] = f"workflow-eval:{fixture['known_sender']}:{step.thread}"
                     payload["subject"] = "Synthetic studio question"
                 result["inputs"].append(payload)
@@ -498,7 +598,22 @@ def run_scenario(engine, scenario: Scenario, model) -> dict:
                 result["runs"].append(run)
                 first_sources.setdefault(step.thread, run["source_message_id"])
                 all_sources.setdefault(step.thread, []).append(run["source_message_id"])
-                if run["status"] == "awaiting_review":
+                if (
+                    run["status"] == "awaiting_review"
+                    and not baseline
+                    and step.thread_context_status == "needs_confirmation"
+                ):
+                    snapshot = observer.snapshot(
+                        f"email_{index + 1}:guarded_intake", run["conversation_id"]
+                    )
+                    requests = snapshot["context"].get("_agent_memory", {}).get("requests", {})
+                    check(
+                        f"email_{index + 1}:guarded_intake_does_not_update_memory",
+                        requests.get(run["conversation_id"], {}).get("source_message_id")
+                        == run["source_message_id"],
+                        False,
+                    )
+                elif run["status"] == "awaiting_review":
                     observer.inspect(
                         f"email_{index + 1}:memory_after_intake",
                         run["conversation_id"],
@@ -509,36 +624,39 @@ def run_scenario(engine, scenario: Scenario, model) -> dict:
                     {**c, "name": f"email_{index + 1}:" + c["name"]}
                     for c in grade_run(run, step.expect, fixture)
                 )
-                if step.expect.absence_verified is True and previous:
+                if step.expect.original_absence_notice or (
+                    step.expect.absence_verified is True and previous
+                ):
                     check(
                         f"email_{index + 1}:original_notice",
                         run["interpretation"].get("absence_message_id"),
                         first_sources[step.thread],
                     )
                 if payload.get("thread_id"):
-                    context = result["routing_contexts"][-1] if result["routing_contexts"] else {}
-                    check(
-                        f"email_{index + 1}:model_source",
-                        context.get("source_id"),
-                        run["source_message_id"],
+                    context = next(
+                        (
+                            entry
+                            for entry in reversed(result["routing_contexts"])
+                            if entry["source_id"] == run["source_message_id"]
+                        ),
+                        {},
                     )
-                    check(
-                        f"email_{index + 1}:model_same_thread_history",
-                        context.get("history_ids"),
+                    _grade_thread_context(
+                        check,
+                        f"email_{index + 1}:",
+                        step,
+                        context,
+                        run,
                         all_sources[step.thread],
-                    )
-                    check(
-                        f"email_{index + 1}:model_no_other_thread_memory",
-                        sorted(set(context.get("memory_threads", [])) - {run["conversation_id"]}),
-                        [],
+                        all_replies.get(step.thread, []),
+                        seeded,
+                        baseline=baseline,
                     )
                 check(f"email_{index + 1}:no_business_changes", database_snapshot(engine), before)
                 with Session(engine) as db:
                     source = db.get(Message, UUID(run["source_message_id"]))
                     check(f"email_{index + 1}:stored_email", source.body, payload["body"])
                 if step.received_before_absence:
-                    from datetime import timedelta
-
                     with Session(engine) as db, db.begin():
                         source = db.get(Message, UUID(run["source_message_id"]))
                         missed = db.get(ClassSession, UUID(fixture["sessions"]["absence"]))
@@ -616,6 +734,7 @@ def run_scenario(engine, scenario: Scenario, model) -> dict:
                     run = client.get("/api/v1/agent-runs/" + run["id"]).json()
                     if run["status"] != "approved":
                         break
+                    all_replies.setdefault(step.thread, []).append(run["approved_response_id"])
                 threads[step.thread] = run
             if (
                 run
