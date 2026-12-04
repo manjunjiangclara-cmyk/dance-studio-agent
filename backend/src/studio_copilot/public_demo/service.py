@@ -389,11 +389,17 @@ class PublicDemo:
                     (token, lease),
                 )
 
-    def execute(self, token, stage, *, teacher_answers=(), revision=None, body=None):
+    def execute(
+        self, token, stage, *, teacher_answers=(), revision=None, body=None, draft_preview=None
+    ):
         if stage not in {"evidence", "draft", "revise", "approve"}:
             raise ValueError("Invalid demo stage")
         with self._lease(token) as row:
-            model = self.factory()
+            model = (
+                self.factory(draft_preview=draft_preview)
+                if draft_preview is not None and self.factory is OpenAIModel
+                else self.factory()
+            )
             store = DemoStore(self, row)
             config = {"configurable": {"thread_id": row["request_id"]}, "recursion_limit": 30}
             try:

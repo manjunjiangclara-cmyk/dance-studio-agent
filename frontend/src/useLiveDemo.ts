@@ -44,6 +44,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
   const [evidence, setEvidence] = useState<string[] | null>(null);
   const [missingInformation, setMissingInformation] = useState<string[]>([]);
   const [draft, setDraft] = useState<string | null>(null);
+  const [draftPreview, setDraftPreview] = useState("");
   const [revision, setRevision] = useState<number | null>(null);
   const [bookingProposed, setBookingProposed] = useState(false);
   const [automaticApproval, setAutomaticApproval] = useState<Approval | null>(
@@ -53,6 +54,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
   const [model, setModel] = useState("");
   const [busy, setBusy] = useState<Stage | null>(null);
   const [error, setError] = useState("");
+  const [failedStage, setFailedStage] = useState<Stage | null>(null);
   const runToken = useRef("");
   const requestId = useRef(crypto.randomUUID());
   const pending = useRef(false);
@@ -106,6 +108,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
     pending.current = true;
     setBusy(stage);
     setError("");
+    setFailedStage(null);
     try {
       if (!runToken.current) {
         const run = await request<{ token: string }>(
@@ -130,6 +133,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
         if (!mounted.current) return;
         runToken.current = run.token;
       }
+      const streaming = stage === "draft" || stage === "revise";
       const result = await request<{
         evidence?: string[];
         missing_information?: string[];
@@ -139,21 +143,30 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
         booking_proposed?: boolean;
         automatic_approval?: Approval;
         model: string;
-      }>(`/api/public-demo/${stage}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${runToken.current}`,
+      }>(
+        `/api/public-demo/${stage}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${runToken.current}`,
+            ...(streaming ? { Accept: "text/event-stream" } : {}),
+          },
+          body: JSON.stringify(
+            streaming
+              ? {
+                  teacher_answers: teacherAnswers,
+                  ...(stage === "revise" ? { revision } : {}),
+                }
+              : {},
+          ),
         },
-        body: JSON.stringify(
-          stage === "draft" || stage === "revise"
-            ? {
-                teacher_answers: teacherAnswers,
-                ...(stage === "revise" ? { revision } : {}),
-              }
-            : {},
-        ),
-      });
+        streaming
+          ? (body) => {
+              if (mounted.current) setDraftPreview(body);
+            }
+          : undefined,
+      );
       if (!mounted.current) return;
       if (stage === "evidence" && Array.isArray(result.evidence)) {
         setEvidence(result.evidence);
@@ -178,10 +191,14 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
       setModel(result.model);
       return result;
     } catch (caught) {
+      if (mounted.current) setFailedStage(stage);
       report(caught);
     } finally {
       pending.current = false;
-      if (mounted.current) setBusy(null);
+      if (mounted.current) {
+        setDraftPreview("");
+        setBusy(null);
+      }
     }
   }
 
@@ -190,6 +207,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
     pending.current = true;
     setBusy("approve");
     setError("");
+    setFailedStage(null);
     try {
       const result = await request<Approval>("/api/public-demo/approve", {
         method: "POST",
@@ -205,6 +223,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
       setApproval(result);
       return result;
     } catch (caught) {
+      if (mounted.current) setFailedStage("approve");
       report(caught);
     } finally {
       pending.current = false;
@@ -218,12 +237,14 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
     missingInformation,
     reviewRequirements,
     draft,
+    draftPreview,
     bookingProposed,
     approval,
     automaticApproval,
     model,
     busy,
     error,
+    failedStage,
     execute,
     approve,
     runToken,

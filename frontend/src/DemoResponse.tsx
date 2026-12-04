@@ -98,7 +98,7 @@ export function DemoResponse({
         inputId={
           separateEvidence ? "walkthrough-response" : "live-review-response"
         }
-        value={body}
+        value={live.draftPreview || body}
         onChange={(reply) => {
           setEdited(reply);
           onEdit?.(reply);
@@ -112,9 +112,11 @@ export function DemoResponse({
         }
         placeholder="Write a response or generate a draft."
         description={
-          !live.draft
-            ? "Generate a response based on the email and available studio information. Review it before approving."
-            : undefined
+          live.draftPreview
+            ? "Draft preview. Review and approval are available after generation finishes."
+            : !live.draft
+              ? "Generate a response based on the email and available studio information. Review it before approving."
+              : undefined
         }
       />
       {!approved && (
@@ -266,11 +268,13 @@ export function DemoResponse({
             className="button secondary"
             disabled={working || Boolean(live.busy)}
             onClick={() =>
-              live.draft
-                ? void approve()
-                : separateEvidence && !live.evidence
-                  ? void live.execute("evidence")
-                  : void generate()
+              live.failedStage === "revise"
+                ? void applyTeacherAnswers()
+                : live.failedStage === "approve"
+                  ? void approve()
+                  : separateEvidence && !live.evidence
+                    ? void live.execute("evidence")
+                    : void generate()
             }
           >
             Retry
