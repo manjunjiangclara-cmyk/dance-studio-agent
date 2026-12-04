@@ -34,6 +34,8 @@ export function DemoResponse({
   const booking = live.approval?.booking;
   const approved = Boolean(live.approval);
   const needsTeacherInput = live.reviewRequirements.includes("teacher_input");
+  const revisionPending =
+    live.busy === "revise" || live.failedStage === "revise";
   const [working, setWorking] = useState(false);
   const generating = useRef(false);
   const questionsAnswered = live.missingInformation.every((_, index) =>
@@ -98,7 +100,7 @@ export function DemoResponse({
         inputId={
           separateEvidence ? "walkthrough-response" : "live-review-response"
         }
-        value={body}
+        value={live.draftPreview || body}
         onChange={(reply) => {
           setEdited(reply);
           onEdit?.(reply);
@@ -112,9 +114,11 @@ export function DemoResponse({
         }
         placeholder="Write a response or generate a draft."
         description={
-          !live.draft
-            ? "Generate a response based on the email and available studio information. Review it before approving."
-            : undefined
+          live.draftPreview
+            ? "Draft preview. Review and approval are available after generation finishes."
+            : !live.draft
+              ? "Generate a response based on the email and available studio information. Review it before approving."
+              : undefined
         }
       />
       {!approved && (
@@ -131,7 +135,9 @@ export function DemoResponse({
             setTeacherAnswers(answers);
             onAnswers?.(answers, false);
           }}
-          disabled={(!live.draft && answersLocked) || working}
+          disabled={
+            (!live.draft && answersLocked) || working || revisionPending
+          }
         />
       )}
       {!live.draft && (
@@ -184,7 +190,12 @@ export function DemoResponse({
               </p>
               <button
                 className="button primary"
-                disabled={!questionsAnswered || working || Boolean(live.busy)}
+                disabled={
+                  !questionsAnswered ||
+                  working ||
+                  Boolean(live.busy) ||
+                  revisionPending
+                }
                 onClick={() => void applyTeacherAnswers()}
               >
                 {working || live.busy === "revise"
@@ -266,11 +277,13 @@ export function DemoResponse({
             className="button secondary"
             disabled={working || Boolean(live.busy)}
             onClick={() =>
-              live.draft
-                ? void approve()
-                : separateEvidence && !live.evidence
-                  ? void live.execute("evidence")
-                  : void generate()
+              live.failedStage === "revise"
+                ? void applyTeacherAnswers()
+                : live.failedStage === "approve"
+                  ? void approve()
+                  : separateEvidence && !live.evidence
+                    ? void live.execute("evidence")
+                    : void generate()
             }
           >
             Retry

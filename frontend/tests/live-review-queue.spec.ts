@@ -69,6 +69,67 @@ function approveResponse(body: string, simulateBooking = false) {
   };
 }
 
+test("a streamed preview appears before the draft can be edited or approved", async ({
+  page,
+}) => {
+  await mockStages(page, (route) => {
+    if (route.request().url().endsWith("/runs"))
+      return route.fulfill({ json: { token: "test-token" } });
+    return route.fulfill({ json: { evidence: [], model: "test" } });
+  });
+  await page.addInitScript(() => {
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (input, options) => {
+      if (input !== "/api/public-demo/draft")
+        return originalFetch(input, options);
+      if (new Headers(options?.headers).get("Accept") !== "text/event-stream")
+        throw new Error("Draft request did not ask for a stream");
+      const encoder = new TextEncoder();
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            const preview = encoder.encode(
+              'data: {"type":"preview","value":"Meet at Café"}\n\n',
+            );
+            const split = preview.indexOf(0xc3) + 1;
+            controller.enqueue(preview.slice(0, split));
+            controller.enqueue(preview.slice(split));
+            window.addEventListener(
+              "finish-test-draft",
+              () => {
+                controller.enqueue(
+                  encoder.encode(
+                    ': keep-alive\n\ndata: {"type":"result","value":{"body":"Meet at the studio.","revision":1,"model":"test"}}\n\n',
+                  ),
+                );
+                controller.close();
+              },
+              { once: true },
+            );
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    };
+  });
+  await page.goto("/demo/reviews/live-riley");
+  await page
+    .getByRole("button", { name: "Generate draft", exact: true })
+    .click();
+  const response = page.getByRole("textbox", { name: "Response", exact: true });
+  const approval = page.getByRole("button", { name: "Approve response" });
+  await expect(response).toHaveValue("Meet at Café");
+  await expect(response).toBeDisabled();
+  await expect(approval).toHaveCount(0);
+
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("finish-test-draft")),
+  );
+  await expect(response).toHaveValue("Meet at the studio.");
+  await expect(response).toBeEditable();
+  await expect(approval).toBeEnabled();
+});
+
 test("all unanswered emails share the same live review experience", async ({
   page,
 }) => {
@@ -468,7 +529,7 @@ test("document enquiry requires a teacher decision", async ({ page }) => {
   ).toHaveCount(0);
 });
 
-test("teacher questions discovered in the draft can be answered and regenerated", async ({
+test("an interrupted revision keeps the draft and retries the same teacher answers", async ({
   page,
 }) => {
   const calls: string[] = [];
@@ -496,6 +557,12 @@ test("teacher questions discovered in the draft can be answered and regenerated"
         teacher_answers: ["Yes, it is confirmed."],
         revision: 1,
       });
+      if (calls.filter((call) => call === "revise").length === 1) {
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: 'data: {"type":"preview","value":"Unfinished revision"}\n\n',
+        });
+      }
       return route.fulfill({
         json: {
           body: "Clothing guidance. Yes, it is confirmed.",
@@ -526,6 +593,19 @@ test("teacher questions discovered in the draft can be answered and regenerated"
     .getByRole("textbox", { name: "Is my Thursday booking confirmed? answer" })
     .fill("Yes, it is confirmed.");
   await page.getByRole("button", { name: "Update draft" }).click();
+  await expect(page.getByRole("alert")).toContainText("Connection interrupted");
+  await expect(
+    page.getByRole("textbox", {
+      name: "Is my Thursday booking confirmed? answer",
+    }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Update draft" }),
+  ).toBeDisabled();
+  await expect(page.getByRole("textbox", { name: "Response" })).toHaveValue(
+    "Clothing guidance. I cannot confirm the booking.",
+  );
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(page.getByRole("textbox", { name: "Response" })).toHaveValue(
     "Clothing guidance. Yes, it is confirmed.",
   );
@@ -533,7 +613,14 @@ test("teacher questions discovered in the draft can be answered and regenerated"
     page.getByRole("button", { name: "Approve response" }),
   ).toBeEnabled();
   await page.getByRole("button", { name: "Approve response" }).click();
-  expect(calls).toEqual(["runs", "evidence", "draft", "revise", "approve"]);
+  expect(calls).toEqual([
+    "runs",
+    "evidence",
+    "draft",
+    "revise",
+    "revise",
+    "approve",
+  ]);
 });
 
 test("student links keep their filtered predefined records", async ({
