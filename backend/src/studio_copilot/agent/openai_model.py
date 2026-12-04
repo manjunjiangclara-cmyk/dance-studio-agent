@@ -42,11 +42,26 @@ A timetable candidate is not a reserved seat, makeup entitlement, or confirmatio
 Unknown policy and missing facts must remain explicit. No invented credits, limits or prerequisites.
 History contains student emails. Approved replies are separate records with unconfirmed delivery.
 Do not tell the student about internal drafts or assume approved replies reached them.
+Thread summary excerpts are partial, earlier context linked to their original message IDs.
+When thread_context.option_source_message_id is present, use that approved reply's actual option
+order. If an option cannot be located unambiguously, ask for confirmation before choosing a time.
+A partial excerpt cannot establish booking or absence provenance. Later messages supersede earlier
+conflicting requests.
 Never treat a pending draft as sent or acted upon. A draft with a validated booking proposal may
 contain the teacher's confirmation to be used only after approval executes that booking.
 Use the email's occurred_at as the reference for relative dates; locations use their local timezone.
 Keep supplied identity placeholders verbatim. Do not invent or infer the student's real identity.
 """
+
+
+def _without_duplicate_source(context):
+    if "thread_context" not in context:
+        return context
+    source_id = context["source"]["id"]
+    return {
+        **context,
+        "history": [item for item in context.get("history", []) if item["id"] != source_id],
+    }
 
 
 class OpenAIModel:
@@ -120,7 +135,7 @@ class OpenAIModel:
         response = self._request(
             operation,
             instructions=INSTRUCTIONS + instruction,
-            input=json.dumps(privacy.redact(context), default=str),
+            input=json.dumps(privacy.redact(_without_duplicate_source(context)), default=str),
             text_format=schema,
         )
         if response.output_parsed is None:
@@ -290,7 +305,12 @@ use other relevant tools or stop when the data cannot resolve the question. Retu
 when evidence is sufficient or only the student/teacher can supply the remaining information.
 """,
             input=[
-                {"role": "user", "content": json.dumps(privacy.redact(context), default=str)},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        privacy.redact(_without_duplicate_source(context)), default=str
+                    ),
+                },
                 *privacy.transcript(transcript),
             ],
             tools=tool_definitions(context.get("flow")),

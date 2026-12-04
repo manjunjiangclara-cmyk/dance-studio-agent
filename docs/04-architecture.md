@@ -16,6 +16,8 @@ flowchart LR
     G --> Q[Read-only backend query tools]
     Q --> DB[(PostgreSQL)]
     Q --> F[Fictional demo records]
+    G --> T[Bounded owner email context]
+    T --> DB
     G --> DB
     P[Editable policy YAML] --> G
 ```
@@ -36,6 +38,8 @@ Shared contracts, `openai_model.py`, policy loading, query tools, and run lifecy
 Application tables store official studio records, messages, run results, and student memory. Alembic manages nine application tables. Each class session owns its independent student UUID list; names resolve from student profiles. `AgentRun` connects a source email to its interpretation, policy snapshot, evidence, current draft, revision, and approved response.
 
 LangGraph's PostgreSQL saver manages checkpoint tables separately. Each run's UUID is its graph thread ID. Framework setup is explicit; startup performs no automatic migration. Review interrupts survive restarts. Conversation continuity comes from application messages and student memory, rather than reusing one student's entire graph state indefinitely.
+
+Owner drafting and revision read student emails and approved replies from the current thread through the source message. The model receives up to 6,000 tokens of distinct email body text, including recent originals and source-linked excerpts for long threads. Follow-ups about earlier options can bring those originals back into context. When the source is too large or the requested option cannot be resolved, the draft asks for confirmation without proposing a booking. The review screen links to the stored originals. An approved reply has unconfirmed delivery.
 
 The first memory update follows interpretation and precedes queries. The second follows storage of the final teacher response. Structured source-linked memory occupies `Student.context._agent_memory`, while `ai_summary` renders it for staff inspection. Other context keys are preserved. Official highest level and enrolments remain staff-managed.
 

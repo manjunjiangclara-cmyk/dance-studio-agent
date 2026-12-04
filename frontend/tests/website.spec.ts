@@ -485,6 +485,7 @@ async function mockWorkspace(
     conflict?: boolean;
     approval?: boolean;
     failIntake?: boolean;
+    threadContext?: boolean;
     classAction?: NonNullable<Run["draft_details"]["action_proposal"]>;
   } = {},
 ) {
@@ -498,6 +499,20 @@ async function mockWorkspace(
   const messages = examples.messages.filter(
     (item) => item.conversation_id === run.conversation_id,
   );
+  if (options.threadContext) {
+    messages.push({
+      ...messages[0],
+      id: "earlier-offer",
+      kind: "teacher_response",
+      body: "I can offer Thursday or Saturday.",
+    });
+    current.draft_details.thread_context = {
+      status: "summarized",
+      source_message_ids: [run.source_message_id, "earlier-offer"],
+      summary_source_message_ids: [],
+      recovered_message_ids: ["earlier-offer"],
+    };
+  }
   await page.route("**/auth/me", (route) =>
     route.fulfill({
       json: {
@@ -655,6 +670,21 @@ test("owner overview retains studio metrics", async ({ page }) => {
   await expect(
     page.getByText("Student profiles", { exact: true }),
   ).toBeVisible();
+});
+
+test("owner opens an earlier original from the draft's email context", async ({ page }) => {
+  await mockWorkspace(page, { threadContext: true });
+  await page.goto(`/workspace/reviews/${run.id}`);
+  await page.getByText("Email context used for this draft", { exact: true }).click();
+  const reference = page.getByRole("link", {
+    name: /Reviewed response · delivery unconfirmed.*Earlier original/,
+  });
+  await expect(reference).toHaveAttribute("href", "#message-earlier-offer");
+  await reference.click();
+  await expect(page.locator("#message-earlier-offer")).toBeVisible();
+  await expect(page.locator("#message-earlier-offer")).toContainText(
+    "I can offer Thursday or Saturday.",
+  );
 });
 
 test("owner approval submits edited text and the reviewed revision", async ({

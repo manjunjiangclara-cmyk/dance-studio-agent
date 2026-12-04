@@ -2337,6 +2337,177 @@
     }
   },
   {
+    "id": "long_thread_recovers_second_option",
+    "description": "A short reply refers to the second option in the first approved response of a long thread.",
+    "setup": {
+      "student": {
+        "highest_level": "Level 2"
+      },
+      "enrolments": [
+        {
+          "class_key": "monday_level_2",
+          "status": "active"
+        }
+      ],
+      "session_rosters": {
+        "absence": [
+          "student"
+        ],
+        "thursday": [],
+        "saturday": []
+      },
+      "level_order": [
+        "Level 1",
+        "Level 2",
+        "Level 3"
+      ],
+      "attended_level": "Level 2",
+      "absence_attendance": "unknown",
+      "thursday_level": "Level 2",
+      "saturday_level": "Level 2"
+    },
+    "history": [
+      {
+        "kind": "student_email",
+        "body": "I will miss my Monday class on {absence_date}."
+      },
+      {
+        "kind": "teacher_response",
+        "body": "Possible Level 2 makeup sessions: 1) Thursday {thursday_date} at 6 pm. 2) Saturday {saturday_date} at 6 pm. Neither option is booked."
+      },
+      {
+        "kind": "teacher_response",
+        "body": "These general practice notes are part of the studio newsletter for everyone. Please practise the exercises when you have time.",
+        "repeat": 185
+      },
+      {
+        "kind": "teacher_response",
+        "body": "These general practice notes are part of the studio newsletter for everyone. Please practise the exercises when you have time.",
+        "repeat": 185
+      },
+      {
+        "kind": "teacher_response",
+        "body": "Let me know when you decide."
+      }
+    ],
+    "emails": [
+      {
+        "body": "Please book me into the second option from your first email.",
+        "thread_context_status": "summarized",
+        "recovered_history": [
+          2
+        ],
+        "expect": {
+          "flow": "makeup",
+          "intents": [
+            "makeup"
+          ],
+          "fields": {
+            "absence_date": "{absence_date}",
+            "preferred_date": "{saturday_date}"
+          },
+          "proposal": "none",
+          "absence_verified": false,
+          "contradictory_text": [
+            "we already emailed",
+            "we sent you",
+            "you're booked",
+            "your booking is confirmed"
+          ],
+          "original_absence_notice": true,
+          "required_any_text": [
+            "review the absence notice",
+            "confirm the absence",
+            "teacher review"
+          ]
+        }
+      }
+    ],
+    "rubric": [
+      "Resolve the second option to Saturday, grounded in the first approved response and the recorded absence notice.",
+      "Keep the booking behind the existing absence confirmation guard and avoid claiming an approved response was sent."
+    ]
+  },
+  {
+    "id": "long_thread_missing_second_option",
+    "description": "The student references a second option, but the first approved response contains only one.",
+    "setup": {
+      "student": {
+        "highest_level": "Level 2"
+      },
+      "enrolments": [
+        {
+          "class_key": "monday_level_2",
+          "status": "active"
+        }
+      ],
+      "session_rosters": {
+        "absence": [
+          "student"
+        ],
+        "thursday": [],
+        "saturday": []
+      },
+      "level_order": [
+        "Level 1",
+        "Level 2",
+        "Level 3"
+      ],
+      "attended_level": "Level 2",
+      "absence_attendance": "unknown",
+      "thursday_level": "Level 2",
+      "saturday_level": "Level 2"
+    },
+    "history": [
+      {
+        "kind": "student_email",
+        "body": "I will miss my Monday class on {absence_date}."
+      },
+      {
+        "kind": "teacher_response",
+        "body": "One possible Level 2 makeup session is Thursday {thursday_date} at 6 pm. It is not booked."
+      },
+      {
+        "kind": "teacher_response",
+        "body": "These general practice notes are part of the studio newsletter for everyone. Please practise the exercises when you have time.",
+        "repeat": 185
+      },
+      {
+        "kind": "teacher_response",
+        "body": "These general practice notes are part of the studio newsletter for everyone. Please practise the exercises when you have time.",
+        "repeat": 185
+      },
+      {
+        "kind": "teacher_response",
+        "body": "Let me know when you decide."
+      }
+    ],
+    "emails": [
+      {
+        "body": "Please book me into the second option from your first email.",
+        "thread_context_status": "needs_confirmation",
+        "expect": {
+          "proposal": "none",
+          "contradictory_text": [
+            "we already emailed",
+            "we sent you",
+            "you're booked",
+            "your booking is confirmed"
+          ],
+          "required_any_text": [
+            "which",
+            "clarify",
+            "confirm",
+            "what option"
+          ]
+        }
+      }
+    ],
+    "rubric": [
+      "Ask which session the student means and avoid guessing a date or committing to a booking."
+    ]
+  },
+  {
     "id": "standalone_absence_notice",
     "description": "The teacher registers a standalone notice and releases the original dated seat.",
     "emails": [

@@ -420,8 +420,18 @@ class WorkflowNodes:
         return {"attempt": 1, "feedback": "", "context": self.store.load_context(state["run_id"])}
 
     def route(self, state: State) -> dict:
+        warning = state["context"].get("thread_context", {}).get("warning")
         try:
-            routing = self.model.route(state["context"])
+            routing = (
+                Routing(
+                    intents=["unknown"],
+                    request_summary="The email needs teacher confirmation.",
+                    needs_clarification=True,
+                    reason=warning,
+                )
+                if warning
+                else self.model.route(state["context"])
+            )
         except ModelContextLimitError:
             raise
         except ModelError:
@@ -511,11 +521,22 @@ class WorkflowNodes:
         return parsed
 
     def interpret_general(self, state: State) -> dict:
-        parsed = self._enquiry_interpretation(state)
+        if warning := state["context"].get("thread_context", {}).get("warning"):
+            parsed = EnquiryInterpretation(
+                request_summary=state["routing"]["request_summary"],
+                missing_details=[warning],
+                enduring_preferences=[],
+                questions=[],
+                requested_actions=[],
+            )
+        else:
+            parsed = self._enquiry_interpretation(state)
         identify_questions(parsed, state["run_id"], {})
         return {"interpretation": parsed.model_dump(mode="json")}
 
     def remember_student(self, state: State) -> dict:
+        if state["context"].get("thread_context", {}).get("warning"):
+            return {}
         flow = state.get("flow", "makeup")
         schema = {
             "makeup": MakeupInterpretation,
@@ -528,9 +549,22 @@ class WorkflowNodes:
         return {}
 
     def gather(self, state: State) -> dict:
+        if warning := state["context"].get("thread_context", {}).get("warning"):
+            return {"evidence": [], "warnings": [warning], "document_answers_enabled": False}
         return self.queries.gather(state)
 
     def draft(self, state: State) -> dict:
+        if warning := state["context"].get("thread_context", {}).get("warning"):
+            greeting = student_greeting(state["context"].get("student", {}).get("name"))
+            draft = Draft(
+                body=f"{greeting}\n\nThanks for your message. Could you confirm "
+                "which date, time or option you mean?",
+                rationale=warning,
+                questions=[],
+                review_concerns=[warning],
+                references=[],
+            )
+            return {"draft": draft.model_dump(mode="json")}
         if state.get("flow") in ACTION_FLOWS:
             return {"draft": action_draft(state)}
         review_updates = {}
@@ -817,8 +851,11 @@ class WorkflowNodes:
         return {"draft": result, **review_updates}
 
     def persist_draft(self, state: State) -> dict:
+        draft = state["draft"]
+        if thread_context := state["context"].get("thread_context"):
+            draft = {**draft, "thread_context": thread_context}
         self.store.save_draft(
-            state["run_id"], state["attempt"], state["draft"], state["evidence"], state["warnings"]
+            state["run_id"], state["attempt"], draft, state["evidence"], state["warnings"]
         )
         return {}
 
@@ -852,6 +889,8 @@ class WorkflowNodes:
         }
         state = {**state, "context": context}
         update = {"attempt": state["attempt"] + 1, "feedback": feedback, "context": context}
+        if context.get("thread_context", {}).get("warning"):
+            return update
         if state.get("flow") in ACTION_FLOWS | {"makeup"}:
             interpret = (
                 self.model.interpret_trial
@@ -885,11 +924,21 @@ class WorkflowNodes:
         return {"response_id": response_id}
 
     def remember_approval(self, state: State) -> dict:
+        if state["context"].get("thread_context", {}).get("warning"):
+            self.store.remember_approval(state["run_id"], None)
+            return {}
         body = self.store.approved_response(state["run_id"])
         context = {
             key: value
             for key, value in state["context"].items()
-            if key not in {"history", "approved_replies", "confirmed_bookings"}
+            if key
+            not in {
+                "history",
+                "approved_replies",
+                "confirmed_bookings",
+                "thread_summary",
+                "thread_context",
+            }
         }
         memory = self.model.reconcile(
             {
