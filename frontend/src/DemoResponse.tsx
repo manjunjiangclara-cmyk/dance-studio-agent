@@ -34,6 +34,8 @@ export function DemoResponse({
   const booking = live.approval?.booking;
   const approved = Boolean(live.approval);
   const needsTeacherInput = live.reviewRequirements.includes("teacher_input");
+  const revisionPending =
+    live.busy === "revise" || live.failedStage === "revise";
   const [working, setWorking] = useState(false);
   const generating = useRef(false);
   const questionsAnswered = live.missingInformation.every((_, index) =>
@@ -133,7 +135,9 @@ export function DemoResponse({
             setTeacherAnswers(answers);
             onAnswers?.(answers, false);
           }}
-          disabled={(!live.draft && answersLocked) || working}
+          disabled={
+            (!live.draft && answersLocked) || working || revisionPending
+          }
         />
       )}
       {!live.draft && (
@@ -186,7 +190,12 @@ export function DemoResponse({
               </p>
               <button
                 className="button primary"
-                disabled={!questionsAnswered || working || Boolean(live.busy)}
+                disabled={
+                  !questionsAnswered ||
+                  working ||
+                  Boolean(live.busy) ||
+                  revisionPending
+                }
                 onClick={() => void applyTeacherAnswers()}
               >
                 {working || live.busy === "revise"

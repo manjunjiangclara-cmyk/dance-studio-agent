@@ -594,6 +594,14 @@ test("an interrupted revision keeps the draft and retries the same teacher answe
     .fill("Yes, it is confirmed.");
   await page.getByRole("button", { name: "Update draft" }).click();
   await expect(page.getByRole("alert")).toContainText("Connection interrupted");
+  await expect(
+    page.getByRole("textbox", {
+      name: "Is my Thursday booking confirmed? answer",
+    }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Update draft" }),
+  ).toBeDisabled();
   await expect(page.getByRole("textbox", { name: "Response" })).toHaveValue(
     "Clothing guidance. I cannot confirm the booking.",
   );
