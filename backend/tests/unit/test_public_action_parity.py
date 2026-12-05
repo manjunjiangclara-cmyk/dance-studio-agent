@@ -200,7 +200,7 @@ def test_fictional_offer_acceptance_uses_the_shared_consent_checks():
     )
     context = records.walkthrough_context("new", str(uuid4()), "Yes, please book it.")
     reply = _offer_text(session)
-    context["approved_replies"] = [{"body": reply}]
+    context["approved_replies"] = [{"kind": "teacher_response", "body": reply}]
     context["previous_trial_offer"] = {"body": reply, "session": _details(session)}
     reader = FictionalMakeupReader(records, context)
     source = reader.source(context["source"]["id"])
@@ -215,6 +215,32 @@ def test_fictional_offer_acceptance_uses_the_shared_consent_checks():
     assert (
         _trial_candidate(reader, source, parsed, lambda src: records.previous_offer(context, src))
         is None
+    )
+
+
+def test_notice_tool_scopes_evidence_and_matches_owner_policy_semantics():
+    from studio_copilot.public_demo.records import FictionalMakeupReader
+
+    records = FictionalRecords()
+    student = next(x["id"] for x in records.students.values() if x["display_name"] == "Alex Morgan")
+    context = records.walkthrough_context(student, str(uuid4()), "I cannot attend.")
+    reader = FictionalMakeupReader(records, context)
+    enrolled = {e["class_id"] for e in records.enrolments(student)}
+    session = next(s for s in records.session_rows.values() if s["class_id"] in enrolled)
+    args = {"session_id": session["id"], "absence_message_id": context["source"]["id"]}
+    result = reader.tool("check_absence_notice", args)
+    assert result["absence_message_id"] == context["source"]["id"]
+    assert result["makeup_eligibility"] == "unknown"
+    assert result["references"][0].startswith("policy:")
+    missing = reader.tool("check_absence_notice", {**args, "absence_message_id": str(uuid4())})
+    assert missing["notice_before_start"] is None
+    assert missing["timing_unknown_reason"] == "Absence notification could not be established."
+    context["policy"] = {**context["policy"], "absence_notice_before_start": False}
+    assert reader.tool("check_absence_notice", args)["notice_before_start"] is None
+    other = next(s for s in records.session_rows.values() if s["class_id"] not in enrolled)
+    assert (
+        "not enrolled"
+        in reader.tool("check_absence_notice", {**args, "session_id": other["id"]})["error"]
     )
 
 
@@ -745,3 +771,45 @@ def test_trial_started_during_interpretation_is_not_proposed(tmp_path):
     draft = ledger.execute(token, "draft")
     assert draft["action_proposal"] is None
     assert "Only a future dated session" in draft["revision_guidance"]
+
+
+def test_demo_uses_shared_thread_warning_for_quote_only_followup(tmp_path):
+    from studio_copilot.agent.thread_context import EMPTY_WARNING
+
+    model = ActionModel()
+    model.kind = "absence_notice"
+    records = FictionalRecords()
+    ledger = PublicDemo(tmp_path / "demo.db", factory=lambda: model, records=records)
+    student = next(
+        row["id"] for row in records.students.values() if row["display_name"] == "Alex Morgan"
+    )
+    token = ledger.create_walkthrough(str(uuid4()), student, "I can't come this Thursday.")["token"]
+    ledger.execute(token, "evidence")
+    draft = ledger.execute(token, "draft")
+    ledger.execute(token, "approve", revision=draft["revision"])
+    calls = len(model.routing_contexts)
+    followup = ledger.create_walkthrough(
+        str(uuid4()), student, "> I can't come this Thursday.", token
+    )
+    ledger.execute(followup["token"], "evidence")
+    next_draft = ledger.execute(followup["token"], "draft")
+    assert "confirm" in next_draft["body"].lower()
+    assert len(model.routing_contexts) == calls
+    with ledger.db() as db:
+        import json
+
+        saved_draft = json.loads(
+            db.execute(
+                "SELECT draft FROM graph_runs WHERE token = ?", (followup["token"],)
+            ).fetchone()[0]
+        )
+        assert saved_draft["thread_context"]["warning"] == EMPTY_WARNING
+        interpretation = db.execute(
+            "SELECT interpretation FROM graph_runs WHERE token = ?", (followup["token"],)
+        ).fetchone()[0]
+    assert '"flow": "teacher_handoff"' in interpretation
+    ledger.execute(followup["token"], "approve", revision=next_draft["revision"])
+    next_turn = ledger.create_walkthrough(
+        str(uuid4()), student, "Could you clarify that?", followup["token"]
+    )
+    assert next_turn["token"]

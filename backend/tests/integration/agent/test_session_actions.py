@@ -184,7 +184,22 @@ def configure_trial(model):
     )
 
 
-def test_trial_approval_adds_only_one_dated_membership(rig, trial_request, db_engine):
+@pytest.mark.parametrize(
+    "request_wording",
+    [
+        "first trial",
+        "first session",
+        "very first session",
+        "first one-off class",
+        "first one‑off class",
+    ],
+)
+def test_trial_approval_adds_only_one_dated_membership(
+    rig, trial_request, db_engine, request_wording
+):
+    with Session(db_engine) as db, db.begin():
+        source = db.get(Message, trial_request["source"])
+        source.body = source.body.replace("first trial", request_wording)
     configure_trial(rig[1])
     run = start(rig, trial_request)
     assert run["draft_details"]["action_proposal"]["kind"] == "trial_booking"
@@ -202,6 +217,30 @@ def test_trial_approval_adds_only_one_dated_membership(rig, trial_request, db_en
             db.scalar(select(Enrolment).where(Enrolment.student_id == trial_request["student"]))
             is None
         )
+
+
+def test_ambiguous_thread_clarification_approval_finishes_without_booking(
+    rig, trial_request, db_engine
+):
+    with Session(db_engine) as db, db.begin():
+        db.get(Message, trial_request["source"]).body = "Please book the second option."
+        original_context = dict(db.get(Student, trial_request["student"]).context)
+    rig[1].fail_reconcile = True
+    run = start(rig, trial_request)
+    assert run["draft_details"]["thread_context"]["status"] == "needs_confirmation"
+    assert not run["draft_details"].get("action_proposal")
+    assert not run["draft_details"].get("booking_session_id")
+
+    first = review(rig[0], run, "approve")
+    assert first.status_code == 200, first.text
+    assert first.json()["status"] == "approved"
+    repeated = review(rig[0], run, "approve")
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["approved_response_id"] == first.json()["approved_response_id"]
+    with Session(db_engine) as db:
+        assert not db.get(ClassSession, trial_request["session"]).students
+        assert db.scalar(select(func.count()).select_from(SessionAction)) == 0
+        assert db.get(Student, trial_request["student"]).context == original_context
 
 
 @pytest.mark.parametrize(

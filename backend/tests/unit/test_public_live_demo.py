@@ -664,6 +664,29 @@ def test_public_token_cannot_access_owner_or_mutate_inputs(client):
     assert approval.json()["status"] == "approved_mock"
 
 
+def test_draft_stream_finishes_with_the_same_checkpointed_result_as_json(client, demo):
+    _, model = demo
+    created = client.post(f"{BASE}/runs", json={"scenario": "booking", "request_id": str(uuid4())})
+    headers = {"Authorization": "Bearer " + created.json()["token"]}
+    stream_headers = {**headers, "Accept": "text/event-stream"}
+    premature = client.post(f"{BASE}/draft", json={}, headers=stream_headers)
+    assert premature.headers["content-type"].startswith("text/event-stream")
+    assert json.loads(premature.text.removeprefix("data: ")) == {
+        "type": "error",
+        "value": {"status": 409, "message": "Find supporting evidence before generating a draft."},
+    }
+
+    assert client.post(f"{BASE}/evidence", json={}, headers=headers).status_code == 200
+    streamed = client.post(f"{BASE}/draft", json={}, headers=stream_headers)
+    assert streamed.headers["cache-control"] == "no-store"
+    replayed = client.post(f"{BASE}/draft", json={}, headers=headers)
+    assert json.loads(streamed.text.removeprefix("data: ")) == {
+        "type": "result",
+        "value": replayed.json(),
+    }
+    assert len(model.drafts) == 1
+
+
 def test_cross_origin_cannot_admit_or_resume_a_demo(client):
     response = client.post(
         f"{BASE}/runs",
@@ -951,11 +974,11 @@ def test_trial_requires_clear_consent_and_a_single_matching_session(demo, email)
     assert "automatic_approval" not in ledger.execute(run["token"], "evidence")
 
 
-def test_full_fictional_trial_does_not_auto_book(demo):
+def test_full_fictional_trial_does_not_auto_book(demo, monkeypatch):
     ledger, model = demo
     _trial_model(model)
     session = selected_saturday(ledger.records.data, "Level 1")
-    session["capacity"] = len(session["students"])
+    monkeypatch.setitem(session, "capacity", len(session["students"]))
     run = ledger.create_walkthrough(
         str(uuid4()), "new", "Please book the Level 1 trial on Saturday at 4 pm in Brunswick."
     )

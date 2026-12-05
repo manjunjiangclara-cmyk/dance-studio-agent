@@ -16,6 +16,7 @@ type Params = Record<string, string | number | undefined>;
 export async function request<T>(
   path: string,
   options?: RequestInit,
+  onPreview?: (body: string) => void,
 ): Promise<T> {
   const controller = new AbortController();
   const timeout = window.setTimeout(
@@ -28,6 +29,13 @@ export async function request<T>(
       signal: controller.signal,
       credentials: "same-origin",
     });
+    if (
+      response.ok &&
+      onPreview &&
+      response.headers.get("content-type")?.startsWith("text/event-stream")
+    ) {
+      return await readDraftStream<T>(response, onPreview);
+    }
     const value = await response.json().catch(() => ({}));
     if (!response.ok)
       throw new ApiError(
@@ -44,6 +52,38 @@ export async function request<T>(
     );
   } finally {
     clearTimeout(timeout);
+  }
+}
+
+async function readDraftStream<T>(
+  response: Response,
+  onPreview: (body: string) => void,
+): Promise<T> {
+  const reader = response.body
+    ?.pipeThrough(new TextDecoderStream())
+    .getReader();
+  if (!reader) throw new ApiError("The draft stream did not start.");
+  try {
+    let buffer = "";
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) throw new ApiError("The draft stream ended early.");
+      buffer += chunk.value;
+      let end = buffer.indexOf("\n\n");
+      while (end !== -1) {
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        end = buffer.indexOf("\n\n");
+        if (!frame.startsWith("data: ")) continue;
+        const event = JSON.parse(frame.slice(6));
+        if (event.type === "preview") onPreview(event.value);
+        if (event.type === "result") return event.value as T;
+        if (event.type === "error")
+          throw new ApiError(event.value.message, event.value.status);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
   }
 }
 

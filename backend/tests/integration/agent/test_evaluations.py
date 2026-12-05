@@ -119,6 +119,46 @@ def test_email_evaluation_harness_runs_complete_lifecycle(db_engine, case_id):
         assert f"email_{index}:memory_after_intake" in stages
 
 
+@pytest.mark.parametrize("has_second_option", [True, False])
+def test_evaluation_checks_long_thread_originals_and_teacher_revision(db_engine, has_second_option):
+    class RecoveredOptionModel(EmailScenarioModel):
+        def interpret_makeup(self, context):
+            [reply] = [
+                message
+                for message in context["approved_replies"]
+                if message["id"] == context["thread_context"]["option_source_message_id"]
+            ]
+            absence = context["history"][0]
+            return MakeupInterpretation(
+                request_summary="Book the second option from the earlier reply.",
+                absence_date=re.search(r"\d{4}-\d{2}-\d{2}", absence["body"]).group(),
+                absence_message_id=absence["id"],
+                preferred_date=re.search(r"2\) Saturday (\d{4}-\d{2}-\d{2})", reply["body"])[1],
+                preferred_weekday="Saturday",
+                location_preference=None,
+                missing_details=[],
+                enduring_preferences=[],
+            )
+
+    case_id = (
+        "long_thread_recovers_second_option"
+        if has_second_option
+        else "long_thread_missing_second_option"
+    )
+    case = next(item for item in load_scenarios() if item.id == case_id)
+    case.review = "revise"
+    with postgres_checkpointer(db_engine) as saver:
+        saver.setup()
+    result = run_scenario(db_engine, case, RecoveredOptionModel())
+    assert result["passed"], [check for check in result["checks"] if not check["passed"]]
+    original = result["runs"][0]["draft_details"]["thread_context"]
+    revision = result["reviews"][0]["result"]["draft_details"]["thread_context"]
+    assert revision == original
+    assert original["summary_source_message_ids"]
+    assert original["status"] == ("summarized" if has_second_option else "needs_confirmation")
+    assert bool(result["routing_contexts"]) is has_second_option
+
+
 class TransitionModel(EmailScenarioModel):
     def route(self, context):
         body = context["source"]["body"]

@@ -68,7 +68,14 @@ def model_context(context):
     return {
         key: value
         for key, value in context.items()
-        if key not in {"walkthrough", "simulated_actions", "previous_trial_offer", "demo_now"}
+        if key
+        not in {
+            "walkthrough",
+            "simulated_actions",
+            "previous_trial_offer",
+            "demo_now",
+            "_demo_raw_messages",
+        }
     }
 
 
@@ -76,6 +83,7 @@ class FictionalRecords:
     def __init__(self, records=None):
         self.data = records if records is not None else copy.deepcopy(example_records())
         self.classes = {row["id"]: row for row in self.data["classes"]}
+        self.terms = {row["id"]: row for row in self.data["terms"]}
         self.locations = {row["id"]: row for row in self.data["locations"]}
         self.session_rows = {row["id"]: row for row in self.data["class_sessions"]}
         self.messages = {row["id"]: row for row in self.data["messages"]}
@@ -247,19 +255,33 @@ class FictionalRecords:
         return bookings
 
     def enrolments(self, student_id, on_date=None):
-        return [
-            {**row, "class_name": self.classes[row["class_id"]]["name"]}
-            for row in self.data["enrolments"]
-            if row["student_id"] == str(student_id)
-            and (
-                on_date is None
-                or (
-                    row["status"] != "cancelled"
-                    and row["starts_on"] <= on_date
-                    and (row["ends_on"] is None or row["ends_on"] >= on_date)
-                )
+        items = []
+        for row in self.data["enrolments"]:
+            if row["student_id"] != str(student_id):
+                continue
+            group = self.classes[row["class_id"]]
+            term = self.terms[group["term_id"]]
+            if on_date is not None and not (
+                row["status"] in {"active", "ended"}
+                and row["starts_on"] <= on_date
+                and (row["ends_on"] is None or row["ends_on"] >= on_date)
+                and term["starts_on"] <= on_date <= term["ends_on"]
+            ):
+                continue
+            items.append(
+                {
+                    "id": row["id"],
+                    "class_id": row["class_id"],
+                    "class_name": group["name"],
+                    "level": group["level"],
+                    "term": self.terms[group["term_id"]]["name"],
+                    "location_id": group["location_id"],
+                    "starts_on": row["starts_on"],
+                    "ends_on": row["ends_on"],
+                    "status": row["status"],
+                }
             )
-        ]
+        return items
 
     def session(self, session_id):
         row = self.session_rows[str(session_id)]
@@ -323,7 +345,11 @@ class FictionalRecords:
 
     def previous_offer(self, context, source):
         offer = context.get("previous_trial_offer")
-        replies = context.get("approved_replies", [])
+        replies = [
+            item
+            for item in context.get("_demo_raw_messages", context.get("approved_replies", []))
+            if item.get("kind") == "teacher_response"
+        ]
         if not offer or not replies or offer.get("body") != replies[-1].get("body"):
             return None
         try:
@@ -372,7 +398,12 @@ class FictionalMakeupReader:
             return None
         if row is None and self.context.get("walkthrough"):
             row = next(
-                (item for item in self.context["history"] if item["id"] == str(notice_id)), None
+                (
+                    item
+                    for item in self.context.get("_demo_raw_messages", self.context["history"])
+                    if item["id"] == str(notice_id)
+                ),
+                None,
             )
         if row is None:
             return None
@@ -389,8 +420,9 @@ class FictionalMakeupReader:
     def notice_followups(self, notice):
         return [
             message
-            for row in self.context["history"]
-            if (message := self.notice(row["id"]))
+            for row in self.context.get("_demo_raw_messages", self.context["history"])
+            if row.get("kind") == "student_email"
+            and (message := self.notice(row["id"]))
             and message.id != notice.id
             and message.created_at >= notice.created_at
         ]
@@ -508,81 +540,198 @@ class FictionalMakeupReader:
             return {"items": items, "references": ["enrolment:" + row["id"] for row in items]}
         if name == "get_locations":
             items = [
-                row
-                for row in self.records.locations.values()
+                {key: row[key] for key in ("id", "name", "address", "timezone")}
+                for row in sorted(self.records.locations.values(), key=lambda row: row["id"])
                 if not arguments.get("location_id") or arguments["location_id"] == row["id"]
-            ]
+            ][:30]
             return {"items": items, "references": ["location:" + row["id"] for row in items]}
         if name == "get_timetable":
-            items = [
-                {
-                    **row,
-                    "location": self.records.locations[row["location_id"]],
-                    "upcoming_sessions": [
-                        self._item(self.session(session["id"]))
-                        for session in self.records.session_rows.values()
-                        if session["class_id"] == row["id"]
-                        and self.session(session["id"]).starts_at >= self.records.now
-                    ],
-                }
-                for row in self.records.classes.values()
-            ]
-            return {"items": items, "references": ["class:" + row["id"] for row in items]}
+            return self._timetable()
         if name == "search_sessions":
             return self._search(arguments, session_cursor)
         if name == "check_absence_notice":
-            notice = self.notice(arguments["absence_message_id"])
-            session = self.session(arguments["session_id"])
-            if notice is None:
-                return {"error": "Notice not found.", "references": []}
+            try:
+                session = self.session(arguments["session_id"])
+            except (KeyError, ValueError):
+                return {"error": "Session not found.", "references": []}
+            local_date = session.starts_at.astimezone(
+                ZoneInfo(session.regular_class.location.timezone)
+            ).date()
+            if not any(
+                e["class_id"] == str(session.class_id)
+                for e in self.records.enrolments(str(self.student_id), local_date.isoformat())
+            ):
+                return {
+                    "error": "Student is not enrolled in this session's class on that date.",
+                    "references": [],
+                }
+            source = self.source(self.context["source"]["id"])
+            notice_id = arguments.get("absence_message_id")
+            notice = self.notice(notice_id) if notice_id else None
+            if not (
+                source
+                and source.kind == "student_email"
+                and notice
+                and notice.kind == "student_email"
+                and notice.conversation_id == source.conversation_id
+                and notice.occurred_at <= source.occurred_at
+                and notice.created_at <= source.created_at
+            ):
+                notice = None
+            policy = self.context["policy"]
+            references = ["policy:" + policy["version"], "session:" + str(session.id)]
+            if notice:
+                references.append("message:" + str(notice.id))
             return {
-                "absence_message_id": str(notice.id),
-                "rule_enabled": self.context["policy"]["absence_notice_before_start"],
-                "notice_before_start": notice.occurred_at < session.starts_at,
-                "references": ["message:" + str(notice.id), "session:" + str(session.id)],
+                "rule_enabled": policy["absence_notice_before_start"],
+                "notice_before_start": notice.occurred_at < session.starts_at
+                if policy["absence_notice_before_start"] and notice
+                else None,
+                "absence_message_id": str(notice.id) if notice else None,
+                "timing_unknown_reason": None
+                if notice
+                else "Absence notification could not be established.",
+                "makeup_eligibility": "unknown",
+                **({"explanation": policy["explanation"]} if "explanation" in policy else {}),
+                "references": references,
             }
         return {"error": "This lookup is unavailable in the fictional records.", "references": []}
+
+    def _timetable(self):
+        reference_at = datetime.fromisoformat(self.context["source"]["occurred_at"])
+        candidates = sorted(
+            (
+                group
+                for group in self.records.classes.values()
+                if self.records.terms[group["term_id"]]["ends_on"]
+                >= (reference_at.date() - timedelta(days=1)).isoformat()
+            ),
+            key=lambda group: (self.records.terms[group["term_id"]]["starts_on"], group["id"]),
+        )[:31]
+        items, references = [], []
+        for group in candidates[:30]:
+            term = self.records.terms[group["term_id"]]
+            location = self.records.locations[group["location_id"]]
+            zone = ZoneInfo(location["timezone"])
+            local_date = reference_at.astimezone(zone).date().isoformat()
+            if term["ends_on"] < local_date:
+                continue
+            sessions = sorted(
+                (
+                    self.session(row["id"])
+                    for row in self.records.session_rows.values()
+                    if row["class_id"] == group["id"]
+                    and datetime.fromisoformat(row["starts_at"]) >= reference_at
+                ),
+                key=lambda session: (session.starts_at, session.id),
+            )[:9]
+            items.append(
+                {
+                    "id": group["id"],
+                    "name": group["name"],
+                    "level": group["level"],
+                    "prerequisites": group.get("prerequisites"),
+                    "term": {
+                        "id": term["id"],
+                        "name": term["name"],
+                        "starts_on": term["starts_on"],
+                        "ends_on": term["ends_on"],
+                        "current_at_source": term["starts_on"] <= local_date <= term["ends_on"],
+                    },
+                    "location": {
+                        "id": location["id"],
+                        "name": location["name"],
+                        "timezone": location["timezone"],
+                    },
+                    "upcoming_sessions": [
+                        {
+                            "id": str(session.id),
+                            "starts_at": session.starts_at.astimezone(zone).isoformat(),
+                            "ends_at": session.ends_at.astimezone(zone).isoformat(),
+                            "weekday": session.starts_at.astimezone(zone).strftime("%A"),
+                        }
+                        for session in sessions[:8]
+                    ],
+                    "sessions_truncated": len(sessions) > 8,
+                }
+            )
+            references.extend(
+                ["class:" + group["id"], "term:" + term["id"], "location:" + location["id"]]
+            )
+            references.extend("session:" + str(session.id) for session in sessions[:8])
+        return {
+            "items": items,
+            "limit": 30,
+            "truncated": len(candidates) > 30,
+            "reference_at": reference_at.isoformat(),
+            "references": list(dict.fromkeys(references)),
+        }
 
     @staticmethod
     def _item(session):
         group = session.regular_class
+        zone = ZoneInfo(group.location.timezone)
         return {
             "id": str(session.id),
             "class_id": str(session.class_id),
             "class_name": group.name,
             "level": group.level,
+            "prerequisites": group.prerequisites,
             "location_id": str(group.location_id),
-            "location_name": group.location.name,
-            "starts_at": session.starts_at.isoformat(),
+            "starts_at": session.starts_at.astimezone(zone).isoformat(),
             "ends_at": session.ends_at.isoformat(),
             "capacity": session.capacity,
             "remaining_places": max(0, session.capacity - len(session.students)),
+            "makeup_availability": (
+                "eligibility unknown until teacher approval; capacity rechecked on booking"
+            ),
+            "placement": "requires policy or teacher judgment",
         }
 
     def _search(self, arguments, cursor):
-        sessions = sorted(
-            (self.session(value) for value in self.records.session_rows),
-            key=lambda row: (row.starts_at, row.id),
+        lower = datetime.combine(
+            date.fromisoformat(arguments["from_date"]) - timedelta(days=1), time.min, UTC
         )
-        items = []
+        upper = datetime.combine(
+            date.fromisoformat(arguments["to_date"]) + timedelta(days=2), time.min, UTC
+        )
+        sessions = sorted(
+            (
+                session
+                for value in self.records.session_rows
+                if (session := self.session(value))
+                and lower <= session.starts_at < upper
+                and (cursor is None or (session.starts_at, session.id) > cursor)
+                and (
+                    not arguments.get("level") or arguments["level"] == session.regular_class.level
+                )
+                and (
+                    not arguments.get("location_id")
+                    or arguments["location_id"] == str(session.regular_class.location_id)
+                )
+            ),
+            key=lambda row: (row.starts_at, row.id),
+        )[:500]
+        items, scanned, last_session = [], 0, None
         for session in sessions:
-            if cursor is not None and (session.starts_at, session.id) <= cursor:
-                continue
+            scanned += 1
+            last_session = session
             local = session.starts_at.astimezone(ZoneInfo(session.regular_class.location.timezone))
             if not arguments["from_date"] <= local.date().isoformat() <= arguments["to_date"]:
                 continue
             if arguments.get("weekday") is not None and arguments["weekday"] != local.weekday():
                 continue
-            if arguments.get("level") and arguments["level"] != session.regular_class.level:
-                continue
-            if arguments.get("location_id") and arguments["location_id"] != str(
-                session.regular_class.location_id
-            ):
-                continue
             items.append(self._item(session))
-        next_cursor = [items[29]["starts_at"], items[29]["id"]] if len(items) > 30 else None
+            if len(items) == 30:
+                break
+        next_cursor = (
+            [last_session.starts_at.isoformat(), str(last_session.id)]
+            if last_session and (scanned == 500 or len(items) == 30)
+            else None
+        )
         return {
-            "items": items[:30],
-            "references": ["session:" + row["id"] for row in items[:30]],
+            "items": items,
+            "limit": 30,
             "next_cursor": next_cursor,
+            "references": ["session:" + row["id"] for row in items],
         }

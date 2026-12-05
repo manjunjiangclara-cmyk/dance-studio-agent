@@ -1,17 +1,24 @@
 """Anonymous fictional demo API, separate from the authenticated staff API."""
 
+import asyncio
+import json
+import logging
 import os
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 
 from studio_copilot.public_demo.fixtures import PUBLIC_DOCUMENTS
 from studio_copilot.public_demo.records import FictionalRecords
 from studio_copilot.public_demo.service import PublicDemo
+
+logger = logging.getLogger(__name__)
 
 
 class LimitedRoute(APIRoute):
@@ -127,27 +134,81 @@ def create_walkthrough_run(request: Request, body: WalkthroughRun):
 
 @router.post("/evidence")
 def evidence(request: Request, body: Empty):
-    return service(request).execute(token(request), "evidence")
+    return draft_result(request, "evidence")
 
 
 @router.post("/draft")
 def draft(request: Request, body: DraftInput):
     if body.regenerate:
         raise HTTPException(422, "Regeneration requires a reviewed draft revision.")
-    return service(request).execute(
-        token(request), "draft", teacher_answers=body.teacher_answers, feedback=body.feedback
+    return draft_result(
+        request, "draft", teacher_answers=body.teacher_answers, feedback=body.feedback
     )
 
 
 @router.post("/revise")
 def revise(request: Request, body: DraftInput):
-    return service(request).execute(
-        token(request),
+    return draft_result(
+        request,
         "revise",
         teacher_answers=body.teacher_answers,
         revision=body.revision,
         feedback=body.feedback,
         regenerate=body.regenerate,
+    )
+
+
+def draft_result(request, stage, **kwargs):
+    demo = service(request)
+    run_token = token(request)
+    accepted = request.headers.get("accept", "").split(",")
+    if not any(value.strip() == "text/event-stream" for value in accepted):
+        return demo.execute(run_token, stage, **kwargs)
+
+    async def events():
+        loop = asyncio.get_running_loop()
+        queue = asyncio.Queue()
+        connected = True
+
+        def publish(kind, payload):
+            if connected:
+                queue.put_nowait((kind, payload))
+
+        async def execute():
+            try:
+                result = await run_in_threadpool(
+                    demo.execute,
+                    run_token,
+                    stage,
+                    draft_preview=lambda body: loop.call_soon_threadsafe(publish, "preview", body),
+                    **kwargs,
+                )
+            except HTTPException as error:
+                publish("error", {"status": error.status_code, "message": error.detail})
+            except Exception:
+                logger.exception("public_demo_stream_failed")
+                publish("error", {"status": 502, "message": "The draft could not complete."})
+            else:
+                publish("result", result)
+
+        worker = asyncio.create_task(execute())
+        try:
+            while True:
+                try:
+                    kind, payload = await asyncio.wait_for(queue.get(), timeout=10)
+                except TimeoutError:
+                    yield ": keep-alive\n\n"
+                    continue
+                yield f"data: {json.dumps({'type': kind, 'value': payload})}\n\n"
+                if kind != "preview":
+                    await worker
+                    return
+        finally:
+            # Let the leased workflow finish and checkpoint even if the browser leaves.
+            connected = False
+
+    return StreamingResponse(
+        events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"}
     )
 
 

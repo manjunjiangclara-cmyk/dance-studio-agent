@@ -123,6 +123,12 @@ export interface Run extends RecordBase {
     question_resolutions?: QuestionResolution[];
     required_question_ids?: string[];
     failure_code?: string;
+    thread_context?: {
+      status: "complete" | "summarized" | "needs_confirmation";
+      source_message_ids: string[];
+      summary_source_message_ids: string[];
+      recovered_message_ids: string[];
+    };
   };
   policy_snapshot: Record<string, unknown>;
   error: string | null;

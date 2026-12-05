@@ -11,10 +11,12 @@ flowchart LR
     Classify --> Gather[Gather evidence and verify actions]
     Gather -->|Public document question| Documents[Retrieve and verify demo document passages]
     Gather -->|Owner document question| OwnerDocuments[Retrieve and verify enabled owner documents]
-    Gather -->|Timetable or booking| Records[Read fictional records and verify candidates]
+    Gather -->|Public timetable or booking| Records[Read fictional records and verify candidates]
+    Gather -->|Owner timetable or booking| OwnerRecords[Read owner records and verify candidates]
     Documents --> Draft[Draft]
     OwnerDocuments --> Draft
     Records --> Draft
+    OwnerRecords --> Draft
     Draft --> Review[Review exact draft revision]
     Review --> Approve[Approve reviewed proposal]
     Review -->|Resolve teacher questions and regenerate| Gather
@@ -36,6 +38,8 @@ The demo uses the same drafting and wording rules as the owner workspace. The vi
 - `POST /api/public-demo/evidence` runs the graph through drafting to the shared review pause and returns supporting evidence. `POST /api/public-demo/draft` returns that draft and its action proposal. `POST /api/public-demo/revise` accepts the revision, up to 20 ordered teacher answers or deferrals, optional free-text feedback, or a regeneration request; it returns the updated draft revision.
 - `POST /api/public-demo/close` closes the current review without saving a reply or action; a walkthrough can continue with a new email.
 - `POST /api/public-demo/approve` requires the reviewed revision. A proposed action must retain its verified confirmation wording. Approval records a simulated action and response in the private ledger; subsequent turns in the same conversation see the simulated action. Published fictional records and owner data are not changed.
+
+Draft and revise requests can send `Accept: text/event-stream` to receive read-only email previews while the model writes. Each `data:` frame contains a JSON object with `type` and `value`. A `preview` value is the current body text. A terminal `result` contains the existing draft response and its reviewable revision. A terminal `error` contains the status and message. A cached or deterministic reply can complete without preview frames. Older clients receive the usual JSON response.
 
 The live POST endpoints require the exact configured website origin. Runs expire after one hour or at the end of the Melbourne day. Hosted demos share a 20-run daily cap. Loopback previews are unlimited. Retries keep the same run identity and teacher decisions. The SQLite ledger holds both stage state and LangGraph checkpoints and removes expired records. It must be private and shared by workers running the demo. The owner database and Postgres checkpointer are unchanged.
 

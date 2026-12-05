@@ -23,6 +23,7 @@ from studio_copilot.agent.persistence.store import update_memory
 from studio_copilot.agent.proposals import confirmed_booking_snapshot, validate_booking_snapshot
 from studio_copilot.agent.question_resolutions import require_resolved_questions
 from studio_copilot.agent.review_requirements import review_requirements
+from studio_copilot.agent.thread_context import prepare_thread_context
 from studio_copilot.agent.workflow.graph import Workflow
 from studio_copilot.public_demo.records import CASES, FictionalRecords, model_context
 
@@ -206,6 +207,8 @@ class PublicDemo:
                 db.execute("ALTER TABLE graph_runs ADD COLUMN student_memory TEXT")
             if "revision_answers" not in columns:
                 db.execute("ALTER TABLE graph_runs ADD COLUMN revision_answers TEXT")
+            if "finalized" not in columns:
+                db.execute("ALTER TABLE graph_runs ADD COLUMN finalized INTEGER NOT NULL DEFAULT 0")
 
             db.execute("""CREATE TABLE IF NOT EXISTS walkthrough_inputs (
                 request_id TEXT PRIMARY KEY, student TEXT NOT NULL, email_body TEXT NOT NULL,
@@ -303,13 +306,8 @@ class PublicDemo:
                     raise HTTPException(
                         409, "Continue with the same sender after reviewing the reply."
                     )
-                response_id = str(uuid5(UUID(previous["request_id"]), "demo-teacher-response"))
-                memory = json.loads(previous["student_memory"] or "{}")
-                responses = (
-                    memory.get("context", {}).get("_agent_memory", {}).get("approved_responses", {})
-                )
                 if previous["busy_until"] > now or (
-                    previous["approval"] and response_id not in responses
+                    previous["approval"] and not previous["finalized"]
                 ):
                     raise HTTPException(
                         409, "The previous approval is still finalizing. Retry it first."
@@ -470,6 +468,7 @@ class PublicDemo:
         body=None,
         feedback=None,
         regenerate=False,
+        draft_preview=None,
     ):
         if stage not in {"evidence", "draft", "revise", "approve", "close"}:
             raise ValueError("Invalid demo stage")
@@ -492,7 +491,11 @@ class PublicDemo:
                 return {"status": "closed", "revision": revision}
             if row["closed"]:
                 raise HTTPException(409, "This review has been closed.")
-            model = DemoModel(self.factory())
+            model = DemoModel(
+                self.factory(draft_preview=draft_preview)
+                if draft_preview is not None and self.factory is OpenAIModel
+                else self.factory()
+            )
             store = DemoStore(self, row)
             config = {"configurable": {"thread_id": row["request_id"]}, "recursion_limit": 30}
             try:
@@ -786,7 +789,22 @@ class DemoStore:
         if saved:
             context["student"].update(json.loads(saved))
         context["demo_now"] = self.demo.virtual_now(self.row).isoformat()
-        return context
+        messages = [*context.get("history", []), *context.get("approved_replies", [])]
+
+        def ordering(message):
+            raw = self.demo.records.messages.get(message["id"], {})
+            return (
+                datetime.fromisoformat(message["occurred_at"]),
+                datetime.fromisoformat(raw.get("created_at", message["occurred_at"])),
+                message["id"],
+            )
+
+        messages.sort(key=ordering)
+        return {
+            **context,
+            "_demo_raw_messages": messages,
+            **prepare_thread_context(messages, context["source"]["id"]),
+        }
 
     def _save_memory(self, run_id, source_id, summary, preferences, *, approved=False):
         context = self.load_context(run_id)
@@ -806,7 +824,15 @@ class DemoStore:
             )
 
     def save_routing(self, run_id, routing, flow):
-        pass
+        with self.demo.db() as db:
+            prior = db.execute(
+                "SELECT interpretation FROM graph_runs WHERE request_id = ?", (run_id,)
+            ).fetchone()[0]
+            data = {**json.loads(prior or "{}"), "routing": routing, "flow": flow}
+            db.execute(
+                "UPDATE graph_runs SET interpretation = ? WHERE request_id = ?",
+                (json.dumps(data), run_id),
+            )
 
     def remember_student(self, run_id, interpretation, routing, flow):
         context = self.load_context(run_id)
@@ -816,17 +842,27 @@ class DemoStore:
             interpretation.request_summary,
             interpretation.enduring_preferences,
         )
-        data = {**interpretation.model_dump(mode="json"), "flow": flow}
         with self.demo.db() as db:
+            prior = db.execute(
+                "SELECT interpretation FROM graph_runs WHERE request_id = ?", (run_id,)
+            ).fetchone()[0]
+            data = {
+                **json.loads(prior or "{}"),
+                **interpretation.model_dump(mode="json"),
+                "routing": routing,
+                "flow": flow,
+            }
             db.execute(
                 "UPDATE graph_runs SET interpretation = ? WHERE request_id = ?",
                 (json.dumps(data), run_id),
             )
 
     def save_revision_interpretation(self, run_id, interpretation):
-        prior = json.loads(self.row["interpretation"] or "{}")
-        data = {**interpretation.model_dump(mode="json"), "flow": prior.get("flow", "enquiry")}
         with self.demo.db() as db:
+            prior = db.execute(
+                "SELECT interpretation FROM graph_runs WHERE request_id = ?", (run_id,)
+            ).fetchone()[0]
+            data = {**json.loads(prior or "{}"), **interpretation.model_dump(mode="json")}
             db.execute(
                 "UPDATE graph_runs SET interpretation = ? WHERE request_id = ?",
                 (json.dumps(data), run_id),
@@ -1087,7 +1123,14 @@ class DemoStore:
         return confirmed_booking_snapshot(session, session.regular_class.location)
 
     def remember_approval(self, run_id, memory):
-        response_id = str(uuid5(UUID(run_id), "demo-teacher-response"))
-        self._save_memory(
-            run_id, response_id, memory.request_summary, memory.enduring_preferences, approved=True
-        )
+        if memory is not None:
+            response_id = str(uuid5(UUID(run_id), "demo-teacher-response"))
+            self._save_memory(
+                run_id,
+                response_id,
+                memory.request_summary,
+                memory.enduring_preferences,
+                approved=True,
+            )
+        with self.demo.db() as db:
+            db.execute("UPDATE graph_runs SET finalized = 1 WHERE request_id = ?", (run_id,))

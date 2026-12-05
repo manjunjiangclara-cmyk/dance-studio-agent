@@ -17,6 +17,7 @@ from studio_copilot.agent.proposals import (
 )
 from studio_copilot.agent.question_resolutions import require_resolved_questions
 from studio_copilot.agent.session_actions import commit_action
+from studio_copilot.agent.thread_context import prepare_thread_context
 from studio_copilot.agent.tools import enrolments
 from studio_copilot.bookings.service import create_booking
 from studio_copilot.persistence.models import (
@@ -176,12 +177,14 @@ class WorkflowStore:
                 )
                 .order_by(*order)
             )
-            history, approved_replies = [], []
-            for message in messages:
-                if message.kind == "student_email":
-                    history.append(_message_data(message))
-                else:
-                    approved_replies.append({**_message_data(message), "delivery": "unconfirmed"})
+            thread_messages = [
+                {
+                    **_message_data(message),
+                    **({"delivery": "unconfirmed"} if message.kind == "teacher_response" else {}),
+                }
+                for message in messages
+            ]
+            approved_replies = [m for m in thread_messages if m["kind"] == "teacher_response"]
 
             confirmed_bookings = []
             if approved_replies:
@@ -243,8 +246,8 @@ class WorkflowStore:
                 }
                 context = {**context, "_agent_memory": scoped_memory}
                 summary = _memory_summary(scoped_memory)
-            return {
-                "source": _message_data(source),
+            source_id = str(source.id)
+            context_data = {
                 "conversation_id": str(conversation.id),
                 "student": {
                     "id": str(student.id),
@@ -255,12 +258,11 @@ class WorkflowStore:
                     "ai_summary": summary,
                 },
                 "enrolments": enrolments(student),
-                "history": history,
-                "approved_replies": approved_replies,
                 "confirmed_bookings": confirmed_bookings,
                 "policy": run.policy_snapshot,
                 "intake": run.interpretation.get("intake", {}),
             }
+        return {**context_data, **prepare_thread_context(thread_messages, source_id)}
 
     def save_routing(self, run_id: str, routing: dict, flow: str) -> None:
         with Session(self.engine) as db, db.begin():
@@ -422,19 +424,20 @@ class WorkflowStore:
             run = require(db, AgentRun, UUID(run_id))
             return require(db, Message, run.approved_response_id).body
 
-    def remember_approval(self, run_id: str, memory: ReviewedMemory) -> None:
+    def remember_approval(self, run_id: str, memory: ReviewedMemory | None) -> None:
         with Session(self.engine) as db, db.begin():
             run = _active_run(db, run_id)
-            conversation = require(db, Conversation, run.conversation_id)
-            student = require(db, Student, conversation.student_id, lock=True)
-            _save_memory(
-                db,
-                student,
-                conversation.id,
-                run.approved_response_id,
-                memory.request_summary,
-                memory.enduring_preferences,
-                approved=True,
-                request_source_id=run.source_message_id,
-            )
+            if memory is not None:
+                conversation = require(db, Conversation, run.conversation_id)
+                student = require(db, Student, conversation.student_id, lock=True)
+                _save_memory(
+                    db,
+                    student,
+                    conversation.id,
+                    run.approved_response_id,
+                    memory.request_summary,
+                    memory.enduring_preferences,
+                    approved=True,
+                    request_source_id=run.source_message_id,
+                )
             run.status, run.error = "approved", None

@@ -48,6 +48,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
   const [evidence, setEvidence] = useState<string[] | null>(null);
   const [missingInformation, setMissingInformation] = useState<string[]>([]);
   const [draft, setDraft] = useState<string | null>(null);
+  const [draftPreview, setDraftPreview] = useState("");
   const [revision, setRevision] = useState<number | null>(null);
   const [revisionGuidance, setRevisionGuidance] = useState<string | null>(null);
   const [bookingProposed, setBookingProposed] = useState(false);
@@ -116,6 +117,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
     pending.current = true;
     setBusy(stage);
     setError("");
+    setFailedStage(null);
     try {
       if (!runToken.current) {
         const run = await request<{ token: string }>(
@@ -140,6 +142,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
         if (!mounted.current) return;
         runToken.current = run.token;
       }
+      const streaming = true;
       const result = await request<{
         evidence?: string[];
         missing_information?: string[];
@@ -150,27 +153,36 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
         action_proposal?: Run["draft_details"]["action_proposal"];
         revision_guidance?: string | null;
         model: string;
-      }>(`/api/public-demo/${stage}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${runToken.current}`,
+      }>(
+        `/api/public-demo/${stage}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${runToken.current}`,
+            ...(streaming ? { Accept: "text/event-stream" } : {}),
+          },
+          body: JSON.stringify(
+            stage === "draft" || stage === "revise"
+              ? {
+                  teacher_answers: teacherAnswers,
+                  ...(stage === "revise"
+                    ? {
+                        revision,
+                        ...(feedback ? { feedback } : {}),
+                        ...(regenerate ? { regenerate } : {}),
+                      }
+                    : {}),
+                }
+              : {},
+          ),
         },
-        body: JSON.stringify(
-          stage === "draft" || stage === "revise"
-            ? {
-                teacher_answers: teacherAnswers,
-                ...(stage === "revise"
-                  ? {
-                      revision,
-                      ...(feedback ? { feedback } : {}),
-                      ...(regenerate ? { regenerate } : {}),
-                    }
-                  : {}),
-              }
-            : {},
-        ),
-      });
+        streaming
+          ? (body) => {
+              if (mounted.current) setDraftPreview(body);
+            }
+          : undefined,
+      );
       if (!mounted.current) return;
       if (stage === "evidence" && Array.isArray(result.evidence)) {
         setEvidence(result.evidence);
@@ -195,11 +207,14 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
       setModel(result.model);
       return result;
     } catch (caught) {
-      setFailedStage(stage);
+      if (mounted.current) setFailedStage(stage);
       report(caught);
     } finally {
       pending.current = false;
-      if (mounted.current) setBusy(null);
+      if (mounted.current) {
+        setDraftPreview("");
+        setBusy(null);
+      }
     }
   }
 
@@ -208,6 +223,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
     pending.current = true;
     setBusy("approve");
     setError("");
+    setFailedStage(null);
     try {
       const result = await request<Approval>("/api/public-demo/approve", {
         method: "POST",
@@ -223,7 +239,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
       setApproval(result);
       return result;
     } catch (caught) {
-      setFailedStage("approve");
+      if (mounted.current) setFailedStage("approve");
       report(caught);
     } finally {
       pending.current = false;
@@ -254,7 +270,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
       setClosed(true);
       return result;
     } catch (caught) {
-      setFailedStage("close");
+      if (mounted.current) setFailedStage("close");
       report(caught);
     } finally {
       pending.current = false;
@@ -269,6 +285,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
     reviewRequirements,
     draft,
     revision,
+    draftPreview,
     bookingProposed,
     approval,
     closed,

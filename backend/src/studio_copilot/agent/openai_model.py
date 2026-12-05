@@ -4,9 +4,11 @@ import json
 import logging
 import os
 import time
+from functools import partial
 
 from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
+from pydantic_core import from_json
 
 from studio_copilot.agent.contracts import (
     DocumentEmail,
@@ -38,6 +40,11 @@ A timetable candidate is not a reserved seat, makeup entitlement, or confirmatio
 Unknown policy and missing facts must remain explicit. No invented credits, limits or prerequisites.
 History contains student emails. Approved replies are separate records with unconfirmed delivery.
 Do not tell the student about internal drafts or assume approved replies reached them.
+Thread summary excerpts are partial, earlier context linked to their original message IDs.
+When thread_context.option_source_message_id is present, use that approved reply's actual option
+order. If an option cannot be located unambiguously, ask for confirmation before choosing a time.
+A partial excerpt cannot establish booking or absence provenance. Later messages supersede earlier
+conflicting requests.
 Never treat a pending draft as sent or acted upon. A draft with a validated booking proposal may
 contain the teacher's confirmation to be used only after approval executes that booking.
 Use the email's occurred_at as the reference for relative dates; locations use their local timezone.
@@ -45,8 +52,18 @@ Keep supplied identity placeholders verbatim. Do not invent or infer the student
 """
 
 
+def _without_duplicate_source(context):
+    if "thread_context" not in context:
+        return context
+    source_id = context["source"]["id"]
+    return {
+        **context,
+        "history": [item for item in context.get("history", []) if item["id"] != source_id],
+    }
+
+
 class OpenAIModel:
-    def __init__(self, *, client=None, model: str | None = None):
+    def __init__(self, *, client=None, model: str | None = None, draft_preview=None):
         self.model = model or os.environ.get("OPENAI_MODEL")
         if not self.model:
             raise ModelError("Configure OPENAI_MODEL before starting agent runs.")
@@ -54,6 +71,7 @@ class OpenAIModel:
             raise ModelError("Configure OPENAI_API_KEY before starting agent runs.")
         # One bounded retry for transient SDK errors. No retries for schema/refusal failures.
         self.client = client or OpenAI(timeout=20.0, max_retries=1)
+        self.draft_preview = draft_preview
         self._privacy_key = None
         self._privacy = None
 
@@ -108,15 +126,48 @@ class OpenAIModel:
 
     def _parse(self, context, schema, instruction):
         privacy = self._privacy_for(context)
+        operation = self.client.responses.parse
+        if schema in (Draft, DocumentEmail) and self.draft_preview is not None:
+            operation = partial(self._stream_draft, privacy, self.draft_preview)
+
         response = self._request(
-            self.client.responses.parse,
+            operation,
             instructions=INSTRUCTIONS + instruction,
-            input=json.dumps(privacy.redact(context), default=str),
+            input=json.dumps(privacy.redact(_without_duplicate_source(context)), default=str),
             text_format=schema,
         )
         if response.output_parsed is None:
             raise ModelError("The model declined or returned no structured result.")
         return schema.model_validate(privacy.restore(response.output_parsed.model_dump()))
+
+    def _stream_draft(self, privacy, preview, **kwargs):
+        last_body = ""
+        last_sent = 0.0
+        with self.client.responses.stream(**kwargs) as stream:
+            for event in stream:
+                if event.type != "response.output_text.delta":
+                    continue
+                now = time.monotonic()
+                if now - last_sent < 0.075:
+                    continue
+                try:
+                    partial = from_json(event.snapshot, allow_partial="trailing-strings")
+                except ValueError:
+                    continue
+                body = partial.get("body") if isinstance(partial, dict) else None
+                if not isinstance(body, str) or len(body) > 20_000:
+                    continue
+                # A privacy placeholder can span several provider events.
+                if body.rfind("[") > body.rfind("]"):
+                    body = body[: body.rfind("[")]
+                body = privacy.restore(body)
+                if body.strip() and body != last_body:
+                    preview(body)
+                    last_body, last_sent = body, now
+            try:
+                return stream.get_final_response()
+            except RuntimeError as error:
+                raise ModelError("The model stream ended before the response completed.") from error
 
     def route(self, context):
         return self._parse(
@@ -238,7 +289,12 @@ use other relevant tools or stop when the data cannot resolve the question. Retu
 when evidence is sufficient or only the student/teacher can supply the remaining information.
 """,
             input=[
-                {"role": "user", "content": json.dumps(privacy.redact(context), default=str)},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        privacy.redact(_without_duplicate_source(context)), default=str
+                    ),
+                },
                 *privacy.transcript(transcript),
             ],
             tools=tool_definitions(context.get("flow")),

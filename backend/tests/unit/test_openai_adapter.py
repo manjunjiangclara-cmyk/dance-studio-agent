@@ -6,7 +6,7 @@ import httpx
 import pytest
 from openai import OpenAI
 
-from studio_copilot.agent.contracts import ModelContextLimitError, ModelError
+from studio_copilot.agent.contracts import DocumentEmail, ModelContextLimitError, ModelError
 from studio_copilot.agent.openai_model import OpenAIModel
 from studio_copilot.agent.tools import tool_definitions
 
@@ -36,6 +36,78 @@ def adapter(handler):
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     return OpenAIModel(client=client, model="test-model")
+
+
+def test_structured_draft_stream_previews_only_body_and_restores_complete_placeholders(monkeypatch):
+    preview = []
+    body = "Hi [STUDENT_NAME],\n\nBring socks."
+    text = json.dumps({"body": body})
+    message = {"id": "msg_test", "type": "message", "role": "assistant", "status": "in_progress"}
+    content = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
+    delta = {
+        "type": "response.output_text.delta",
+        "item_id": message["id"],
+        "output_index": 0,
+        "content_index": 0,
+        "logprobs": [],
+    }
+    split = text.index("_NAME")
+    events = [
+        {"type": "response.created", "response": response_payload([], "in_progress")},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                **message,
+                "content": [],
+            },
+        },
+        {
+            "type": "response.content_part.added",
+            "output_index": 0,
+            "content_index": 0,
+            "item_id": message["id"],
+            "part": content,
+        },
+        {**delta, "delta": text[:split]},
+        {**delta, "delta": text[split:]},
+        {
+            "type": "response.completed",
+            "response": response_payload(
+                [{**message, "status": "completed", "content": [{**content, "text": text}]}]
+            ),
+        },
+    ]
+    clock = iter(range(100))
+    monkeypatch.setattr(
+        "studio_copilot.agent.openai_model.time",
+        type("Clock", (), {"monotonic": staticmethod(lambda: next(clock))}),
+    )
+
+    def handler(request):
+        assert json.loads(request.content)["stream"] is True
+
+        def chunks():
+            for index, event in enumerate(events):
+                if event["type"] == "response.completed":
+                    assert preview == ["Hi ", "Hi Riley James,\n\nBring socks."]
+                yield f"data: {json.dumps(dict(event, sequence_number=index))}\n\n".encode()
+
+        class EventStream(httpx.SyncByteStream):
+            def __iter__(self):
+                return chunks()
+
+        return httpx.Response(
+            200, stream=EventStream(), headers={"Content-Type": "text/event-stream"}
+        )
+
+    model = adapter(handler)
+    model.draft_preview = preview.append
+    with model.client:
+        result = model._parse(
+            {"student": {"name": "Riley James"}}, DocumentEmail, "Write an email."
+        )
+    assert result.body == preview[-1]
 
 
 def test_context_length_error_preserves_manual_review_signal():

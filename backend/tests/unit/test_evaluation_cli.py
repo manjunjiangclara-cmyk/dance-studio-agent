@@ -62,7 +62,7 @@ def test_failed_case_closes_client_cleans_context_and_writes_safe_report(
         events.append("model_created")
         return SimpleNamespace(client=SimpleNamespace(close=lambda: events.append("model_closed")))
 
-    def failing_case(*args):
+    def failing_case(*args, **kwargs):
         raise RuntimeError("synthetic-provider-secret")
 
     monkeypatch.setenv("TEST_DATABASE_URL", "postgresql+psycopg://localhost/evaluations_test")
