@@ -148,19 +148,9 @@ export function DemoResponse({
             Boolean(live.busy) ||
             Boolean(live.evidence && !questionsAnswered)
           }
-          onClick={() =>
-            void (separateEvidence && !live.evidence
-              ? live.execute("evidence")
-              : generate())
-          }
+          onClick={() => void generate()}
         >
-          {live.busy === "evidence" && separateEvidence
-            ? "Finding evidence…"
-            : working || live.busy
-              ? "Generating draft…"
-              : separateEvidence && !live.evidence
-                ? "Find evidence"
-                : "Generate draft"}
+          {working || live.busy ? "Generating draft…" : "Generate draft"}
         </button>
       )}
       {(working || live.busy) && (
@@ -281,9 +271,7 @@ export function DemoResponse({
                 ? void applyTeacherAnswers()
                 : live.failedStage === "approve"
                   ? void approve()
-                  : separateEvidence && !live.evidence
-                    ? void live.execute("evidence")
-                    : void generate()
+                  : void generate()
             }
           >
             Retry
