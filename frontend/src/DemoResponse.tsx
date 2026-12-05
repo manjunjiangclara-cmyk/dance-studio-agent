@@ -164,6 +164,7 @@ export function DemoResponse({
           Boolean(live.busy) ||
           approved ||
           live.closed ||
+          live.bookingProposed ||
           Boolean(live.actionProposal) ||
           (separateEvidence && !live.draft)
         }

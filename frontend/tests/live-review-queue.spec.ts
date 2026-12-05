@@ -364,7 +364,7 @@ test("visitors generate and review a temporary live response", async ({
   await expect(page.getByText(/AI-generated draft · test/)).toBeVisible();
   await expect(
     page.getByRole("textbox", { name: "Response", exact: true }),
-  ).toBeEditable();
+  ).toBeDisabled();
   await expect(
     page.getByRole("heading", { name: "Booking confirmed" }),
   ).toHaveCount(0);
