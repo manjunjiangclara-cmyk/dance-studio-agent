@@ -125,3 +125,111 @@ def test_owner_and_demo_apply_the_same_makeup_rules(db_engine, case):
         assert (
             evidence_result(demo, "verify_makeup_request")["existing_makeup_session_id"] == saturday
         )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "absence_future",
+        "absence_historical",
+        "trial",
+        "trial_full",
+        "trial_conditional",
+        "trial_placement",
+    ],
+)
+def test_owner_and_demo_share_action_checks_and_drafts(db_engine, case):
+    from datetime import UTC
+
+    from studio_copilot.agent.makeup import approved_absence
+    from studio_copilot.agent.session_actions import (
+        _prior_trial,
+        action_draft,
+        gather_action_from_reader,
+    )
+    from studio_copilot.bookings.service import session_booking_issue
+    from studio_copilot.public_demo.records import CASES
+
+    data = deepcopy(example_records())
+    absence = case.startswith("absence")
+    source_id = "97aa529c-2ca7-5ee9-86c6-0d7c9da03752" if absence else CASES["riley"]
+    source = next(row for row in data["messages"] if row["id"] == source_id)
+    source["occurred_at"] = (
+        "2027-02-12T10:00:00+11:00" if case == "absence_historical" else "2027-02-11T10:00:00+11:00"
+    )
+    source["body"] = (
+        "I can't come this Thursday."
+        if absence
+        else "Please book me into the Level 1 trial on Saturday 13 February at 4 pm in Brunswick."
+    )
+    if case == "absence_historical":
+        source["body"] = "I missed my class on 2027-02-11."
+    if case == "trial_conditional":
+        source["body"] = source["body"].replace(".", " if it is free.")
+    if case == "trial_full":
+        target = next(
+            row for row in data["class_sessions"] if row["starts_at"].startswith("2027-02-13T16:")
+        )
+        target["capacity"] = len(target["students"])
+    records = FictionalRecords(data)
+    context = records.context_for_message(source_id)
+    if absence:
+        parsed = {
+            "absence_date": "2027-02-11",
+            "absence_class_id": None,
+            "missing_details": [],
+            "enduring_preferences": [],
+        }
+        flow = "absence_notice"
+    else:
+        parsed = {
+            "class_name": "Level 1",
+            "local_date": "2027-02-13",
+            "local_time": "16:00",
+            "location_name": "Brunswick",
+            "request_quote": source["body"],
+            "accepts_offer": False,
+            "missing_details": [],
+            "enduring_preferences": [],
+        }
+        flow = "trial_booking"
+    state = {
+        "run_id": str(uuid4()),
+        "flow": flow,
+        "context": context,
+        "interpretation": parsed,
+        "feedback": "Trial placement confirmed: Adult Ballet · Level 1 · Saturday"
+        if case == "trial"
+        else "",
+    }
+    demo = records.session_action(state)
+    with Session(db_engine) as db:
+        _materialize(db, data)
+        student_id, source_uuid = UUID(context["student"]["id"]), UUID(source_id)
+        reader = WorkspaceMakeupReader(db, student_id, source_uuid, context["policy"])
+        owner = gather_action_from_reader(
+            reader,
+            state,
+            now=records.now,
+            booking_issue=lambda session, now: session_booking_issue(db, student_id, session, now),
+            prior_trial=lambda: bool(_prior_trial(db, student_id)),
+            student=lambda: db.get(Student, student_id),
+            absence_recorded=lambda session: (
+                approved_absence(db, student_id, session.id) is not None
+            ),
+        )
+    owner_result = evidence_result(owner["evidence"], "verify_session_action")
+    demo_result = evidence_result(demo["evidence"], "verify_session_action")
+    for key in ("kind", "issue", "needs_placement", "releases_seat", "already_recorded"):
+        assert owner_result.get(key) == demo_result.get(key)
+    if owner_result["session"]:
+        for key in ("id", "class_id", "class_name", "location_id", "level", "prerequisites"):
+            assert owner_result["session"][key] == demo_result["session"][key]
+        for key in ("starts_at", "ends_at"):
+            assert datetime.fromisoformat(owner_result["session"][key]).astimezone(
+                UTC
+            ) == datetime.fromisoformat(demo_result["session"][key]).astimezone(UTC)
+    owner_draft = action_draft({**state, "evidence": owner["evidence"]})
+    demo_draft = action_draft({**state, "evidence": demo["evidence"]})
+    assert owner_draft["body"] == demo_draft["body"]
+    assert bool(owner_draft.get("action_proposal")) == bool(demo_draft.get("action_proposal"))

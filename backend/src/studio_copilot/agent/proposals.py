@@ -2,7 +2,9 @@
 
 from datetime import datetime
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
+from studio_copilot.administration.service import conflict
 from studio_copilot.agent.draft_voice import student_greeting
 
 
@@ -51,3 +53,50 @@ def candidate_session_ids(evidence: list[dict]) -> set[UUID]:
             except (KeyError, ValueError, TypeError):
                 continue
     return result
+
+
+def validate_booking_snapshot(target, location, student_name, body, evidence):
+    """Verify the reviewed confirmation and session snapshot against current records."""
+    local_start = target.starts_at.astimezone(ZoneInfo(location.timezone))
+    session_details = target.regular_class.name, location.name, local_start
+    if body not in (
+        confirmation_body(*session_details, student_name),
+        legacy_confirmation_body(*session_details),
+    ):
+        conflict("Session details changed. Request a new draft before booking.")
+    snapshots = [
+        item
+        for entry in evidence
+        if entry.get("tool") == "search_sessions"
+        for item in entry.get("result", {}).get("items", [])
+        if str(item.get("id")) == str(target.id)
+    ]
+    if not snapshots:
+        return
+    snapshot = snapshots[-1]
+    for field in ("starts_at", "ends_at"):
+        if field in snapshot and datetime.fromisoformat(snapshot[field]) != getattr(target, field):
+            conflict("The session time changed. Request a new draft before booking.")
+    if snapshot.get("class_id") and str(target.class_id) != str(snapshot["class_id"]):
+        conflict("The session class changed. Request a new draft before booking.")
+    for field, value in (("location_id", str(location.id)), ("location_name", location.name)):
+        if field in snapshot and snapshot[field] != value:
+            conflict("The session location changed. Request a new draft first.")
+    for field, attribute in (
+        ("class_name", "name"),
+        ("level", "level"),
+        ("prerequisites", "prerequisites"),
+    ):
+        if field in snapshot and snapshot[field] != getattr(target.regular_class, attribute):
+            conflict("The class details changed. Request a new draft first.")
+
+
+def confirmed_booking_snapshot(session, location):
+    """Represent a confirmed roster entry in the shared conversation context."""
+    return {
+        "session_id": str(session.id),
+        "class_name": session.regular_class.name,
+        "starts_at": session.starts_at.astimezone(ZoneInfo(location.timezone)).isoformat(),
+        "location_name": location.name,
+        "status": "confirmed",
+    }

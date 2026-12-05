@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, request } from "./data";
-import type { ReviewRequirement } from "./types";
+import type { ReviewRequirement, Run } from "./types";
 
 export type PublicDemoScenario = "booking" | "document" | "noah" | "riley";
 interface DemoStudent {
@@ -16,7 +16,7 @@ interface DemoSession {
   capacity: number;
   students: DemoStudent[];
 }
-type Stage = "evidence" | "draft" | "revise" | "approve";
+type Stage = "evidence" | "draft" | "revise" | "approve" | "close";
 type DemoMessage = { id: string; body: string; occurred_at: string };
 type Approval = {
   status: "approved_mock";
@@ -24,6 +24,10 @@ type Approval = {
   body: string;
   booking_simulated: boolean;
   booking_kind?: "trial" | "makeup";
+  action?: {
+    kind: "absence_notice" | "trial_booking" | "makeup_booking";
+    releases_seat?: boolean;
+  };
   booking?: { student: DemoStudent; session: DemoSession };
 };
 
@@ -45,14 +49,17 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
   const [missingInformation, setMissingInformation] = useState<string[]>([]);
   const [draft, setDraft] = useState<string | null>(null);
   const [revision, setRevision] = useState<number | null>(null);
+  const [revisionGuidance, setRevisionGuidance] = useState<string | null>(null);
   const [bookingProposed, setBookingProposed] = useState(false);
-  const [automaticApproval, setAutomaticApproval] = useState<Approval | null>(
-    null,
-  );
+  const [actionProposal, setActionProposal] = useState<
+    Run["draft_details"]["action_proposal"] | null
+  >(null);
   const [approval, setApproval] = useState<Approval | null>(null);
+  const [closed, setClosed] = useState(false);
   const [model, setModel] = useState("");
   const [busy, setBusy] = useState<Stage | null>(null);
   const [error, setError] = useState("");
+  const [failedStage, setFailedStage] = useState<Stage | null>(null);
   const runToken = useRef("");
   const requestId = useRef(crypto.randomUUID());
   const pending = useRef(false);
@@ -93,11 +100,14 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
   }
 
   async function execute(
-    stage: Exclude<Stage, "approve">,
+    stage: Exclude<Stage, "approve" | "close">,
     teacherAnswers: string[] = [],
+    feedback?: string,
+    regenerate = false,
   ) {
     if (
       pending.current ||
+      closed ||
       (stage === "evidence" && evidence) ||
       (stage === "draft" && draft) ||
       (stage === "revise" && !draft)
@@ -137,7 +147,8 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
         body?: string;
         revision?: number;
         booking_proposed?: boolean;
-        automatic_approval?: Approval;
+        action_proposal?: Run["draft_details"]["action_proposal"];
+        revision_guidance?: string | null;
         model: string;
       }>(`/api/public-demo/${stage}`, {
         method: "POST",
@@ -149,7 +160,13 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
           stage === "draft" || stage === "revise"
             ? {
                 teacher_answers: teacherAnswers,
-                ...(stage === "revise" ? { revision } : {}),
+                ...(stage === "revise"
+                  ? {
+                      revision,
+                      ...(feedback ? { feedback } : {}),
+                      ...(regenerate ? { regenerate } : {}),
+                    }
+                  : {}),
               }
             : {},
         ),
@@ -158,8 +175,6 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
       if (stage === "evidence" && Array.isArray(result.evidence)) {
         setEvidence(result.evidence);
         setMissingInformation(result.missing_information || []);
-        if (result.automatic_approval)
-          setAutomaticApproval(result.automatic_approval);
       } else if (
         (stage === "draft" || stage === "revise") &&
         result.body?.trim() &&
@@ -168,6 +183,8 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
         setDraft(result.body);
         setRevision(result.revision);
         setBookingProposed(Boolean(result.booking_proposed));
+        setActionProposal(result.action_proposal || null);
+        setRevisionGuidance(result.revision_guidance || null);
         setMissingInformation(result.missing_information || []);
       } else {
         throw new Error(
@@ -178,6 +195,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
       setModel(result.model);
       return result;
     } catch (caught) {
+      setFailedStage(stage);
       report(caught);
     } finally {
       pending.current = false;
@@ -186,7 +204,7 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
   }
 
   async function approve(body: string) {
-    if (pending.current || !revision || approval) return;
+    if (pending.current || !revision || approval || closed) return;
     pending.current = true;
     setBusy("approve");
     setError("");
@@ -205,6 +223,38 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
       setApproval(result);
       return result;
     } catch (caught) {
+      setFailedStage("approve");
+      report(caught);
+    } finally {
+      pending.current = false;
+      if (mounted.current) setBusy(null);
+    }
+  }
+
+  async function closeReview() {
+    if (pending.current || !revision || approval || closed) return;
+    pending.current = true;
+    setBusy("close");
+    setError("");
+    try {
+      const result = await request<{ status: string; revision: number }>(
+        "/api/public-demo/close",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${runToken.current}`,
+          },
+          body: JSON.stringify({ revision }),
+        },
+      );
+      if (!mounted.current) return;
+      if (result.status !== "closed")
+        throw new Error("The review could not be closed.");
+      setClosed(true);
+      return result;
+    } catch (caught) {
+      setFailedStage("close");
       report(caught);
     } finally {
       pending.current = false;
@@ -218,14 +268,19 @@ export function useLiveDemo(input: PublicDemoScenario | WalkthroughRun) {
     missingInformation,
     reviewRequirements,
     draft,
+    revision,
     bookingProposed,
     approval,
-    automaticApproval,
+    closed,
+    actionProposal,
+    revisionGuidance,
     model,
     busy,
     error,
+    failedStage,
     execute,
     approve,
+    closeReview,
     runToken,
   };
 }

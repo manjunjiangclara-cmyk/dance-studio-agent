@@ -209,6 +209,10 @@ def _registered_target_matches(request, source, target):
 
 
 def registered_notice_matches(db, notice, source, session):
+    return registered_notice_matches_records(notice, source, session, _notice_followups(db, notice))
+
+
+def registered_notice_matches_records(notice, source, session, followups):
     if notice.conversation_id != source.conversation_id or not reports_absence(notice, session):
         return False
     if notice.id == source.id:
@@ -221,7 +225,7 @@ def registered_notice_matches(db, notice, source, session):
             or reports_absence(message, session)
             or _registered_request(message.body)
         )
-        for message in _notice_followups(db, notice)
+        for message in followups
     )
 
 

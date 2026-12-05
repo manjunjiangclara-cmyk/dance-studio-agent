@@ -1,5 +1,6 @@
 """Read-only adapter for the same fictional records shown by Database and Timetable."""
 
+import copy
 import json
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
@@ -9,7 +10,20 @@ from types import SimpleNamespace
 from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo
 
-from studio_copilot.agent.makeup import attended_rank, gather_makeup_records
+from studio_copilot.agent.makeup import (
+    _notice_digest,
+    _snapshot,
+    attended_rank,
+    gather_makeup_records,
+    registered_notice_matches_records,
+)
+from studio_copilot.agent.session_actions import (
+    _details,
+    _offer_text,
+    gather_action_from_reader,
+    trial_offer_from_records,
+)
+from studio_copilot.bookings.service import session_booking_issue_for_records
 
 CASES = {
     "booking": "97aa529c-2ca7-5ee9-86c6-0d7c9da03752",
@@ -49,9 +63,18 @@ def related_makeup_runs(records, student_id, absence_session_id):
     ]
 
 
+def model_context(context):
+    """Remove ledger adapter metadata from the shared model's context."""
+    return {
+        key: value
+        for key, value in context.items()
+        if key not in {"walkthrough", "simulated_actions", "previous_trial_offer", "demo_now"}
+    }
+
+
 class FictionalRecords:
     def __init__(self, records=None):
-        self.data = records if records is not None else example_records()
+        self.data = records if records is not None else copy.deepcopy(example_records())
         self.classes = {row["id"]: row for row in self.data["classes"]}
         self.locations = {row["id"]: row for row in self.data["locations"]}
         self.session_rows = {row["id"]: row for row in self.data["class_sessions"]}
@@ -61,6 +84,23 @@ class FictionalRecords:
         self.now = datetime.combine(
             date.fromisoformat(self.data["as_of"]), time.min, ZoneInfo("Australia/Melbourne")
         ).astimezone(UTC)
+
+    def for_context(self, context):
+        records = FictionalRecords(copy.deepcopy(self.data))
+        records.now = (
+            datetime.fromisoformat(context["demo_now"]) if context.get("demo_now") else self.now
+        )
+        for action in context.get("simulated_actions", []):
+            row = records.session_rows.get(action["session"]["id"])
+            if row is None:
+                continue
+            student = context["student"]["id"]
+            if action["kind"] == "absence_notice" and action.get("releases_seat"):
+                row["students"] = [value for value in row["students"] if value != student]
+            elif action["kind"] in {"trial_booking", "makeup_booking"}:
+                if student not in row["students"]:
+                    row["students"].append(student)
+        return records
 
     def context(self, scenario):
         return self.context_for_message(CASES[scenario])
@@ -106,45 +146,27 @@ class FictionalRecords:
         }
 
     def walkthrough_context(
-        self, student_id, request_id, body, *, prior=None, reply=None, prior_evidence=()
+        self, student_id, request_id, body, *, prior=None, reply=None, reply_id=None, now=None
     ):
         if prior is not None:
             context = prior
             previous = context["source"]
-            occurred_at = datetime.fromisoformat(previous["occurred_at"]) + timedelta(minutes=1)
-            approved_reply = {
-                "id": str(uuid5(UUID(previous["id"]), "demo-teacher-response")),
-                "kind": "teacher_response",
-                "body": reply,
-                "occurred_at": occurred_at.isoformat(),
-                "delivery": "unconfirmed",
-            }
-            context["approved_replies"].append(approved_reply)
-            questions = {
-                item["result"]["question_id"]: item["result"]["question"]
-                for item in prior_evidence
-                if item["tool"] == "document_answer"
-            }
-            for item in prior_evidence:
-                if item["tool"] != "teacher_question_resolutions":
-                    continue
-                for resolution in item["result"]["items"]:
-                    answer = resolution.get("answer")
-                    if (
-                        resolution["question_id"] in questions
-                        and answer
-                        and answer.casefold().strip() in reply.casefold()
-                    ):
-                        context.setdefault("approved_teacher_answers", []).append(
-                            {
-                                "question": questions[resolution["question_id"]],
-                                "text": answer,
-                                "references": ["message:" + approved_reply["id"]],
-                            }
-                        )
-            occurred_at += timedelta(minutes=1)
+            occurred_at = max(
+                datetime.fromisoformat(previous["occurred_at"]) + timedelta(microseconds=1),
+                now or self.now,
+            )
+            if reply is not None:
+                approved_reply = {
+                    "id": reply_id,
+                    "kind": "teacher_response",
+                    "body": reply,
+                    "occurred_at": occurred_at.isoformat(),
+                    "delivery": "unconfirmed",
+                }
+                context["approved_replies"].append(approved_reply)
+                occurred_at += timedelta(microseconds=1)
         else:
-            occurred_at = self.now
+            occurred_at = now or self.now
             last_message = max(
                 (
                     row
@@ -183,8 +205,7 @@ class FictionalRecords:
             "occurred_at": occurred_at.isoformat(),
         }
         context["source"] = source
-        context["history"] = [*context["history"][-11:], source]
-        context["approved_replies"] = context["approved_replies"][-12:]
+        context["history"] = [*context["history"], source]
         context["walkthrough"] = True
         return context
 
@@ -253,60 +274,85 @@ class FictionalRecords:
             regular_class=SimpleNamespace(
                 name=group["name"],
                 level=group["level"],
+                prerequisites=group.get("prerequisites"),
                 location_id=UUID(group["location_id"]),
                 location=SimpleNamespace(**self.locations[group["location_id"]]),
             ),
         )
 
     def makeup(self, state):
-        reader = FictionalMakeupReader(self, state["context"])
-        return gather_makeup_records(reader, state, self.now)
+        records = self.for_context(state["context"])
+        reader = FictionalMakeupReader(records, state["context"])
+        return gather_makeup_records(reader, state, records.now)
+
+    def session_action(self, state):
+        context = state["context"]
+        records = self.for_context(context)
+        reader = FictionalMakeupReader(records, context)
+        return gather_action_from_reader(
+            reader,
+            state,
+            now=records.now,
+            booking_issue=lambda session, now: records.booking_issue(reader, session, now),
+            prior_trial=lambda: any(
+                a["kind"] == "trial_booking" for a in context.get("simulated_actions", [])
+            ),
+            student=lambda: SimpleNamespace(highest_level=context["student"].get("highest_level")),
+            absence_recorded=lambda session: any(
+                a["kind"] == "absence_notice" and a["session"]["id"] == str(session.id)
+                for a in context.get("simulated_actions", [])
+            ),
+            previous_offer=lambda source: records.previous_offer(context, source),
+        )
+
+    def booking_issue(self, reader, session, now):
+        return session_booking_issue_for_records(
+            reader.student_id, session, now, lambda: reader.overlaps(reader.student_id, session)
+        )
+
+    def trial_offer(self, state, draft):
+        context = state["context"]
+        records = self.for_context(context)
+        reader = FictionalMakeupReader(records, context)
+        return trial_offer_from_records(
+            state,
+            draft,
+            lambda session_id: records.session(session_id),
+            lambda session: records.booking_issue(reader, session, records.now),
+        )
+
+    def previous_offer(self, context, source):
+        offer = context.get("previous_trial_offer")
+        replies = context.get("approved_replies", [])
+        if not offer or not replies or offer.get("body") != replies[-1].get("body"):
+            return None
+        try:
+            session = self.session(offer["session"]["id"])
+        except (KeyError, ValueError):
+            return None
+        if _details(session) != offer["session"] or _offer_text(session) not in offer["body"]:
+            return None
+        return session
 
     @contextmanager
     def tools(self, context):
-        yield FictionalMakeupReader(self, context).tool
+        yield FictionalMakeupReader(self.for_context(context), context).tool
 
-    def demo_documents(self, state, model):
-        """Use the same grounded document pipeline on the isolated public corpus."""
-        from fastapi import HTTPException
-
+    def documents(self, state):
+        """Run owner document retrieval against the isolated fictional corpus."""
         from studio_copilot.documents import online
         from studio_copilot.public_demo import document_index
 
-        if (
-            model.demo_evidence_route(
-                {**state["context"], "interpretation": state["interpretation"]}
-            )
-            != "documents"
-        ):
-            return None
         engine = None
+        clean_state = {**state, "context": model_context(state["context"])}
         try:
-            engine = document_index.engine_from_env()
-            config = document_index.configuration(engine)
-            result = online.gather(engine, state, config=config)
-            if result is None or any(
-                item["result"].get("status") == "failed" for item in result["evidence"]
-            ):
-                raise online.OnlineError("retrieval_failed")
-            prior = state["context"].get("approved_teacher_answers", [])
-            for item in result["evidence"]:
-                answer = item["result"]
-                for fact in reversed(prior):
-                    if fact["question"].casefold().strip() == answer["question"].casefold().strip():
-                        answer.update(
-                            status="answered",
-                            claims=[{"text": fact["text"]}],
-                            references=fact["references"],
-                            sources=[],
-                            missing_information=[],
-                        )
-                        break
-            return result
-        except Exception as error:
-            raise HTTPException(
-                503, "Demo document search is temporarily unavailable. Please retry."
-            ) from error
+            try:
+                engine = document_index.engine_from_env()
+                config = document_index.configuration(engine)
+            except Exception:
+                # Match the owner's failed-configuration evidence without reading owner data.
+                config = False
+            return online.gather(engine, clean_state, config=config)
         finally:
             if engine is not None:
                 engine.dispose()
@@ -315,6 +361,7 @@ class FictionalRecords:
 class FictionalMakeupReader:
     def __init__(self, records, context):
         self.records, self.context = records, context
+        self.student_id = UUID(context["student"]["id"])
 
     def source(self, source_id):
         return self.notice(source_id)
@@ -348,12 +395,21 @@ class FictionalMakeupReader:
             and message.created_at >= notice.created_at
         ]
 
-    def sessions_on(self, student_id, absence_date):
+    def sessions_on(self, student_id, absence_date, *, include_released=False):
         return [
             session
             for row in self.records.session_rows.values()
             if (session := self.session(UUID(row["id"])))
-            and student_id in session.students
+            and (
+                student_id in session.students
+                or include_released
+                and any(
+                    a["kind"] == "absence_notice"
+                    and a.get("releases_seat")
+                    and a["session"]["id"] == str(session.id)
+                    for a in self.context.get("simulated_actions", [])
+                )
+            )
             and session.starts_at.astimezone(
                 ZoneInfo(session.regular_class.location.timezone)
             ).date()
@@ -363,7 +419,42 @@ class FictionalMakeupReader:
     def session(self, session_id):
         return self.records.session(session_id)
 
+    def registered_notice(self, session, source):
+        record = next(
+            (
+                a
+                for a in self.context.get("simulated_actions", [])
+                if a["kind"] == "absence_notice" and a["session"]["id"] == str(session.id)
+            ),
+            None,
+        )
+        if not record:
+            return None
+        notice = self.notice(record["source_id"])
+        if (
+            notice is None
+            or _notice_digest(notice) != record["source_digest"]
+            or not registered_notice_matches_records(
+                notice, source, session, self.notice_followups(notice)
+            )
+        ):
+            return None
+        if self.student_id in session.students:
+            return notice, False
+        if record.get("releases_seat") and all(
+            record["session"].get(key) == value for key, value in _snapshot(session).items()
+        ):
+            return notice, True
+        return None
+
     def existing_makeup(self, student_id, missed_id):
+        for action in self.context.get("simulated_actions", []):
+            if action["kind"] == "makeup_booking" and action.get("absence_session_id") == str(
+                missed_id
+            ):
+                session = self.session(action["session"]["id"])
+                if student_id in session.students:
+                    return session
         for run in related_makeup_runs(self.records.data, student_id, missed_id):
             target = run["draft_details"].get("booking_session_id")
             if run["status"] == "approved" and run["approved_response_id"] and target:

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { BookingProposal } from "./BookingProposal";
 import { DraftEmailEditor } from "./DraftEmailEditor";
 import { SupportingEvidence } from "./SupportingEvidence";
 import { DemoQuestionAnswers } from "./DemoQuestionAnswers";
@@ -14,6 +15,7 @@ export function DemoResponse({
   savedEdit,
   onEdit,
   onApproved,
+  onClosed,
 }: {
   live: ReturnType<typeof useLiveDemo>;
   separateEvidence?: boolean;
@@ -26,6 +28,7 @@ export function DemoResponse({
     approval: NonNullable<ReturnType<typeof useLiveDemo>["approval"]>,
     token: string,
   ) => void;
+  onClosed?: (token: string) => void;
 }) {
   const [teacherAnswers, setTeacherAnswers] = useState<string[]>(savedAnswers);
   const [edited, setEdited] = useState<string | null>(savedEdit ?? null);
@@ -35,14 +38,16 @@ export function DemoResponse({
   const approved = Boolean(live.approval);
   const needsTeacherInput = live.reviewRequirements.includes("teacher_input");
   const [working, setWorking] = useState(false);
+  const [feedback, setFeedback] = useState("");
   const generating = useRef(false);
+  const retryRegeneration = useRef(false);
   const questionsAnswered = live.missingInformation.every((_, index) =>
     teacherAnswers[index]?.trim(),
   );
   useEffect(() => {
     if (live.draft && live.missingInformation.length)
       setTeacherAnswers(Array(live.missingInformation.length).fill(""));
-  }, [live.draft]);
+  }, [live.revision]);
   async function generate() {
     if (generating.current) return;
     if (
@@ -58,12 +63,7 @@ export function DemoResponse({
     try {
       if (!live.evidence) {
         const found = await live.execute("evidence");
-        if (
-          !found ||
-          found.automatic_approval ||
-          found.missing_information?.length
-        )
-          return;
+        if (!found) return;
       } else if (!questionsAnswered) {
         return;
       }
@@ -84,12 +84,66 @@ export function DemoResponse({
     if (result) onApproved?.(result, live.runToken.current);
   }
   async function applyTeacherAnswers() {
-    if (!questionsAnswered) return;
-    const result = await live.execute("revise", teacherAnswers);
+    if (
+      !live.missingInformation.some((_, index) =>
+        teacherAnswers[index]?.trim(),
+      ) &&
+      !feedback.trim()
+    )
+      return;
+    if (
+      edited !== null &&
+      edited !== live.draft &&
+      !window.confirm("Updating the draft will replace your edits. Continue?")
+    )
+      return;
+    retryRegeneration.current = false;
+    const answers = live.missingInformation.map(
+      (_, index) => teacherAnswers[index] || "",
+    );
+    const result = await live.execute(
+      "revise",
+      answers,
+      feedback.trim() || undefined,
+    );
     if (result) {
       setEdited(null);
+      setFeedback("");
       onEdit?.(null);
     }
+  }
+  async function regenerate() {
+    if (
+      edited !== null &&
+      edited !== live.draft &&
+      !window.confirm(
+        "Regenerating the draft will replace your edits. Continue?",
+      )
+    )
+      return;
+    retryRegeneration.current = true;
+    const pendingAnswers = live.missingInformation.map(
+      (_, index) => teacherAnswers[index] || "",
+    );
+    const answers = pendingAnswers.some((answer) => answer.trim())
+      ? pendingAnswers
+      : [];
+    const result = await live.execute(
+      "revise",
+      answers,
+      feedback.trim() || undefined,
+      true,
+    );
+    if (result) {
+      retryRegeneration.current = false;
+      setEdited(null);
+      setFeedback("");
+      onEdit?.(null);
+    }
+  }
+  async function closeReview() {
+    const result = await live.closeReview();
+    if (result) onClosed?.(live.runToken.current);
   }
   return (
     <section className="panel" aria-labelledby="draft-heading">
@@ -107,7 +161,8 @@ export function DemoResponse({
           working ||
           Boolean(live.busy) ||
           approved ||
-          live.bookingProposed ||
+          live.closed ||
+          Boolean(live.actionProposal) ||
           (separateEvidence && !live.draft)
         }
         placeholder="Write a response or generate a draft."
@@ -117,10 +172,10 @@ export function DemoResponse({
             : undefined
         }
       />
-      {!approved && (
+      {!approved && !live.closed && (
         <ReviewRequirementBadges requirements={live.reviewRequirements} />
       )}
-      {live.evidence && (!live.draft || needsTeacherInput) && (
+      {live.evidence && !live.closed && (!live.draft || needsTeacherInput) && (
         <DemoQuestionAnswers
           questions={live.missingInformation}
           answers={teacherAnswers}
@@ -170,45 +225,111 @@ export function DemoResponse({
             {edited === null ? "AI-generated draft" : "AI draft edited"} ·{" "}
             {live.model} · Review before approving
           </p>
-          {live.bookingProposed && !approved && (
-            <p className="muted footnote">
-              Approval simulates the booking for the verified class in the
-              draft.
-            </p>
-          )}
-          {needsTeacherInput && (
+          {live.actionProposal && !live.closed && (
             <>
-              <p className="muted">
-                Answer these teacher questions to update the draft before
-                approving it.
+              <BookingProposal
+                kind={live.actionProposal.kind}
+                releasesSeat={live.actionProposal.releases_seat}
+                booked={approved}
+                className={live.actionProposal.session.class_name}
+                startsAt={live.actionProposal.session.starts_at}
+                timezone={live.actionProposal.session.timezone}
+                location={live.actionProposal.session.location_name}
+              />
+              <p className="muted footnote">
+                This action is a simulation using fictional records.
               </p>
+            </>
+          )}
+          {live.bookingProposed &&
+            !live.actionProposal &&
+            !approved &&
+            !live.closed && (
+              <p className="muted footnote">
+                Approval simulates the booking for the verified class in the
+                draft.
+              </p>
+            )}
+          {!approved && !live.closed && (
+            <div className="demo-revision">
               <button
-                className="button primary"
-                disabled={!questionsAnswered || working || Boolean(live.busy)}
+                className="button secondary"
+                disabled={working || Boolean(live.busy)}
+                onClick={() => void regenerate()}
+              >
+                Regenerate response
+              </button>
+              {live.revisionGuidance && (
+                <p className="muted">{live.revisionGuidance}</p>
+              )}
+              <label htmlFor="demo-revision-feedback">
+                Feedback for the draft
+              </label>
+              <textarea
+                id="demo-revision-feedback"
+                value={feedback}
+                onChange={(event) => setFeedback(event.target.value)}
+                rows={3}
+                disabled={working || Boolean(live.busy)}
+              />
+              <button
+                className="button secondary"
+                disabled={
+                  working ||
+                  Boolean(live.busy) ||
+                  (!feedback.trim() &&
+                    !live.missingInformation.some((_, index) =>
+                      teacherAnswers[index]?.trim(),
+                    ))
+                }
                 onClick={() => void applyTeacherAnswers()}
               >
                 {working || live.busy === "revise"
                   ? "Updating draft…"
                   : "Update draft"}
               </button>
-            </>
+            </div>
           )}
-          <button
-            className="button primary"
-            disabled={
-              !body.trim() ||
-              approved ||
-              needsTeacherInput ||
-              Boolean(live.busy)
-            }
-            onClick={() => void approve()}
-          >
-            {approved
-              ? "Approved"
-              : separateEvidence
-                ? "Simulate approval"
-                : "Approve response"}
-          </button>
+          {!live.closed && (
+            <button
+              className="button primary"
+              disabled={
+                !body.trim() ||
+                approved ||
+                live.closed ||
+                live.missingInformation.length > 0 ||
+                Boolean(feedback.trim()) ||
+                Boolean(live.busy)
+              }
+              onClick={() => void approve()}
+            >
+              {approved
+                ? "Approved"
+                : live.actionProposal?.kind === "absence_notice"
+                  ? live.actionProposal.releases_seat
+                    ? "Approve and cancel booking"
+                    : "Approve and record absence"
+                  : live.actionProposal?.kind === "trial_booking"
+                    ? "Approve and book trial"
+                    : separateEvidence
+                      ? "Simulate approval"
+                      : "Approve response"}
+            </button>
+          )}
+          {!approved && !live.closed && (
+            <button
+              className="text-button danger"
+              disabled={Boolean(live.busy)}
+              onClick={() => void closeReview()}
+            >
+              Close review
+            </button>
+          )}
+          {live.closed && (
+            <p className="muted" role="status">
+              Review closed. No response or action was saved.
+            </p>
+          )}
           {approved && !booking && (
             <p className="muted">
               Simulation complete. No email was sent and no studio records were
@@ -224,7 +345,11 @@ export function DemoResponse({
               >
                 <div className="live-booking-card-header">
                   <div>
-                    <div className="eyebrow">MAKEUP CLASS</div>
+                    <div className="eyebrow">
+                      {live.approval?.booking_kind === "trial"
+                        ? "TRIAL CLASS"
+                        : "MAKEUP CLASS"}
+                    </div>
                     <h3 id="live-booking-heading">Booking confirmed</h3>
                   </div>
                   <span className="live-booking-badge">Simulation</span>
@@ -266,11 +391,17 @@ export function DemoResponse({
             className="button secondary"
             disabled={working || Boolean(live.busy)}
             onClick={() =>
-              live.draft
-                ? void approve()
-                : separateEvidence && !live.evidence
-                  ? void live.execute("evidence")
-                  : void generate()
+              live.failedStage === "revise"
+                ? retryRegeneration.current
+                  ? void regenerate()
+                  : void applyTeacherAnswers()
+                : live.failedStage === "close"
+                  ? void closeReview()
+                  : live.failedStage === "approve"
+                    ? void approve()
+                    : separateEvidence && !live.evidence
+                      ? void live.execute("evidence")
+                      : void generate()
             }
           >
             Retry

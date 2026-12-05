@@ -55,9 +55,11 @@ class ApprovalInput(BaseModel):
 
 
 class DraftInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     revision: int | None = Field(default=None, ge=1)
     teacher_answers: list[str] = Field(default_factory=list, max_length=20)
+    feedback: str | None = Field(default=None, min_length=1, max_length=4000)
+    regenerate: bool = False
 
 
 class Empty(BaseModel):
@@ -130,14 +132,30 @@ def evidence(request: Request, body: Empty):
 
 @router.post("/draft")
 def draft(request: Request, body: DraftInput):
-    return service(request).execute(token(request), "draft", teacher_answers=body.teacher_answers)
+    if body.regenerate:
+        raise HTTPException(422, "Regeneration requires a reviewed draft revision.")
+    return service(request).execute(
+        token(request), "draft", teacher_answers=body.teacher_answers, feedback=body.feedback
+    )
 
 
 @router.post("/revise")
 def revise(request: Request, body: DraftInput):
     return service(request).execute(
-        token(request), "revise", teacher_answers=body.teacher_answers, revision=body.revision
+        token(request),
+        "revise",
+        teacher_answers=body.teacher_answers,
+        revision=body.revision,
+        feedback=body.feedback,
+        regenerate=body.regenerate,
     )
+
+
+@router.post("/close")
+def close_review(request: Request, body: ApprovalInput):
+    if body.body is not None:
+        raise HTTPException(422, "Closing a review does not save a response.")
+    return service(request).execute(token(request), "close", revision=body.revision)
 
 
 @router.post("/approve")

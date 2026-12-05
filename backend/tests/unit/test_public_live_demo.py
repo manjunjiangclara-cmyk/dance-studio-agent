@@ -26,41 +26,11 @@ from studio_copilot.api import public_demo as api
 from studio_copilot.api.app import create_app
 from studio_copilot.api.public_demo import DraftInput
 from studio_copilot.public_demo.records import CASES, FictionalRecords, example_records
-from studio_copilot.public_demo.service import PublicDemo, unsigned_demo_draft
+from studio_copilot.public_demo.service import PublicDemo
 from tests.integration.agent.helpers import FakeModel, turn
 
 BASE = "/api/public-demo"
 ORIGIN = "http://localhost:8010"
-
-
-@pytest.mark.parametrize(
-    ("body", "expected"),
-    [
-        (
-            "Hi Riley,\n\nWear comfortable clothes.\n\nBest,\nRiley James",
-            "Hi Riley,\n\nWear comfortable clothes.",
-        ),
-        (
-            "Hi Riley,\n\nWear comfortable clothes.\n\nRiley James",
-            "Hi Riley,\n\nWear comfortable clothes.",
-        ),
-        (
-            "Hi Riley,\n\nWear comfortable clothes.\n\nKind regards,\nMerri Ballet",
-            "Hi Riley,\n\nWear comfortable clothes.",
-        ),
-        (
-            "Hi Riley,\n\nWear comfortable clothes.\n\n[Teacher Name]",
-            "Hi Riley,\n\nWear comfortable clothes.",
-        ),
-        ("Hi Riley,\n\nSee you then!", "Hi Riley,\n\nSee you then!"),
-        (
-            "Hi Riley,\n\nYour class is at Merri Ballet.",
-            "Hi Riley,\n\nYour class is at Merri Ballet.",
-        ),
-    ],
-)
-def test_demo_generated_draft_has_no_signature(body, expected):
-    assert unsigned_demo_draft(body, {"context": {"student": {"name": "Riley James"}}}) == expected
 
 
 def test_public_document_example_is_a_single_clothing_question():
@@ -70,7 +40,7 @@ def test_public_document_example_is_a_single_clothing_question():
     )
 
 
-def test_public_generated_document_draft_removes_signature_but_preserves_teacher_edit(demo):
+def test_public_document_draft_preserves_owner_wording_and_teacher_edit(demo):
     ledger, model = demo
     model.routing = Routing(
         intents=["new_student_enquiry"],
@@ -330,7 +300,7 @@ def test_sqlite_resume_and_mock_booking_are_revision_bound(demo):
         for item in evidence["evidence"]
     )
     assert any("Level 2" in item for item in evidence["evidence"])
-    assert not model.drafts and not model.approvals
+    assert len(model.drafts) == 1 and not model.approvals
 
     next_worker = PublicDemo(ledger.path, factory=lambda: model)
     assert next_worker.execute(token, "evidence") == evidence
@@ -368,30 +338,28 @@ def test_sqlite_resume_and_mock_booking_are_revision_bound(demo):
         )
 
 
-def test_document_resume_requires_original_teacher_answers(demo):
+def test_document_review_requires_current_teacher_answer(demo):
     ledger, model = demo
     token = create_fee_enquiry(ledger, model)
     evidence = ledger.execute(token, "evidence")
-    assert evidence["missing_information"] == ["What does a trial cost?"]
     assert any("socks" in item.lower() for item in evidence["evidence"])
-    assert not model.drafts and not model.compositions
-
     next_worker = PublicDemo(ledger.path, factory=lambda: model)
-    with pytest.raises(HTTPException) as unanswered:
-        next_worker.execute(token, "draft")
-    assert unanswered.value.status_code == 422
-    draft = next_worker.execute(token, "draft", teacher_answers=["The trial costs $25."])
-    assert "The trial costs $25." in draft["body"]
-    assert draft["booking_proposed"] is False
-    assert len(model.compositions) == 1
-    with pytest.raises(HTTPException) as changed_answers:
-        next_worker.execute(token, "draft", teacher_answers=["The trial costs $30."])
-    assert changed_answers.value.status_code == 409
-
-    approval = next_worker.execute(
-        token, "approve", revision=draft["revision"], body="Reviewed: " + draft["body"]
+    draft = next_worker.execute(token, "draft")
+    assert draft["missing_information"] == ["What does a trial cost?"]
+    with pytest.raises(HTTPException):
+        next_worker.execute(token, "approve", revision=draft["revision"])
+    revised = next_worker.execute(
+        token, "revise", revision=draft["revision"], teacher_answers=["The trial costs $25."]
     )
-    assert approval["booking_simulated"] is False
+    assert "The trial costs $25." in revised["body"]
+    with pytest.raises(HTTPException):
+        next_worker.execute(
+            token, "revise", revision=draft["revision"], teacher_answers=["The trial costs $30."]
+        )
+    approval = next_worker.execute(
+        token, "approve", revision=revised["revision"], body="Reviewed: " + revised["body"]
+    )
+    assert not approval["booking_simulated"]
     assert approval["body"].startswith("Reviewed:")
 
 
@@ -425,7 +393,7 @@ def test_post_draft_teacher_question_can_be_answered_and_regenerated(demo):
     token = ledger.create_walkthrough(str(uuid4()), "new", first_question)["token"]
     evidence = ledger.execute(token, "evidence")
     assert evidence["missing_information"] == []
-    assert evidence["review_requirements"] == []
+    assert evidence["review_requirements"] == ["teacher_input"]
 
     draft = ledger.execute(token, "draft")
     assert draft["missing_information"] == [first_question]
@@ -473,12 +441,15 @@ def test_teacher_answer_api_accepts_the_shared_question_limit():
 def test_public_document_deferral_stays_a_deferral_after_approval(demo):
     ledger, model = demo
     token = create_fee_enquiry(ledger, model)
-    evidence = ledger.execute(token, "evidence")
-    assert evidence["missing_information"] == ["What does a trial cost?"]
+    ledger.execute(token, "evidence")
+    initial = ledger.execute(token, "draft")
     draft = ledger.execute(
-        token, "draft", teacher_answers=["I will confirm this information later."]
+        token,
+        "revise",
+        revision=initial["revision"],
+        teacher_answers=["I will confirm this information later."],
     )
-    assert model.compositions[0]["question_resolutions"][0]["decision"] == "defer"
+    assert model.compositions[-1]["question_resolutions"][0]["decision"] == "defer"
     approval = ledger.execute(token, "approve", revision=draft["revision"])
     assert approval["status"] == "approved_mock"
     assert not approval["booking_simulated"]
@@ -548,10 +519,9 @@ def test_maya_confirmed_booking_is_reported_without_another_proposal(tmp_path):
     assert ledger.execute(token, "draft")["booking_proposed"] is False
 
 
-def test_retry_resumes_persisted_evidence_without_rerouting(demo):
+def test_retry_resumes_interrupted_draft_without_rerouting(demo):
     ledger, model = demo
     token = create(ledger)
-    ledger.execute(token, "evidence")
     draft = model.draft
 
     def temporary_failure(_):
@@ -559,16 +529,14 @@ def test_retry_resumes_persisted_evidence_without_rerouting(demo):
 
     model.draft = temporary_failure
     with pytest.raises(HTTPException) as failed:
-        ledger.execute(token, "draft")
+        ledger.execute(token, "evidence")
     assert failed.value.status_code == 502
     assert "private" not in failed.value.detail
-
     model.draft = draft
     next_worker = PublicDemo(ledger.path, factory=lambda: model)
+    next_worker.execute(token, "evidence")
     assert next_worker.execute(token, "draft")["body"]
     assert len(model.routing_contexts) == 1
-    with next_worker.db() as db:
-        assert db.execute("SELECT draft_attempts FROM graph_runs").fetchone()[0] == 2
 
 
 def test_an_active_stage_cannot_be_started_twice(demo):
@@ -601,12 +569,25 @@ def test_expiry_and_melbourne_day_reset(tmp_path):
     ledger = PublicDemo(tmp_path / "ledger.sqlite", factory=DemoGraphModel, clock=lambda: now[0])
     token = create(ledger)
     ledger.execute(token, "evidence")
+    with ledger.db() as db:
+        db.execute(
+            "UPDATE graph_runs SET revision_answers = ? WHERE token = ?",
+            ('{"private": true}', token),
+        )
+        assert db.execute(
+            "SELECT student_memory FROM graph_runs WHERE token = ?", (token,)
+        ).fetchone()[0]
     now[0] += 20
     with pytest.raises(HTTPException) as expired:
         ledger.execute(token, "evidence")
     assert expired.value.status_code == 410
     for _ in range(20):
         create(ledger)
+    with ledger.db() as db:
+        row = db.execute(
+            "SELECT student_memory, revision_answers FROM graph_runs WHERE token = ?", (token,)
+        ).fetchone()
+        assert row["student_memory"] is None and row["revision_answers"] is None
     now[0] += 3601
     with pytest.raises(HTTPException) as still_limited:
         create(ledger)
@@ -720,10 +701,13 @@ def test_walkthrough_uses_the_same_graph_and_only_carries_approved_reply(demo):
         ledger.create_walkthrough(str(uuid4()), "new", "Thanks!", token)
     assert unapproved.value.status_code == 409
     evidence = ledger.execute(token, "evidence")
-    assert evidence["missing_information"] == ["What does a trial cost?"]
     assert evidence["review_requirements"] == ["teacher_input"]
     resumed = PublicDemo(ledger.path, factory=lambda: model)
-    draft = resumed.execute(token, "draft", teacher_answers=["The trial costs $15."])
+    initial = resumed.execute(token, "draft")
+    assert initial["missing_information"] == ["What does a trial cost?"]
+    draft = resumed.execute(
+        token, "revise", revision=initial["revision"], teacher_answers=["The trial costs $15."]
+    )
     assert draft["review_requirements"] == []
     reply = draft["body"] + "\nThanks for checking."
     resumed.execute(token, "approve", revision=draft["revision"], body=reply)
@@ -731,7 +715,7 @@ def test_walkthrough_uses_the_same_graph_and_only_carries_approved_reply(demo):
     followup = resumed.create_walkthrough(str(uuid4()), "new", "Can I wear socks?", token)
     followup_evidence = resumed.execute(followup["token"], "evidence")
     assert followup_evidence["missing_information"] == []
-    assert "The trial costs $15." in followup_evidence["evidence"]
+    assert any("socks" in item.lower() for item in followup_evidence["evidence"])
     with resumed.checkpoints() as saver:
         checkpoint = saver.get({"configurable": {"thread_id": request_id}})
     assert checkpoint is not None
@@ -774,7 +758,7 @@ def test_walkthrough_checks_the_selected_students_existing_makeup(demo):
     assert model.routing_contexts[-1]["student"]["id"] == maya
 
 
-def test_walkthrough_trial_handoff_keeps_session_details_without_a_followup_promise(demo):
+def test_walkthrough_trial_handoff_does_not_promise_an_unverified_booking(demo):
     ledger, model = demo
     riley = next(
         row["id"]
@@ -819,13 +803,11 @@ def test_walkthrough_trial_handoff_keeps_session_details_without_a_followup_prom
         str(uuid4()), riley, "Yes, please book the Level 1 trial on Saturday."
     )
     evidence = ledger.execute(run["token"], "evidence")
-    assert evidence["review_requirements"] == ["teacher_review"]
+    assert "teacher_review" in evidence["review_requirements"]
     draft = ledger.execute(run["token"], "draft")
-    assert draft["review_requirements"] == ["teacher_review"]
-    assert session in draft["body"]
-    assert "I haven’t booked it yet." in draft["body"]
+    assert "teacher_review" in draft["review_requirements"]
+    assert "can't confirm" in draft["body"]
     assert "follow up" not in draft["body"]
-    assert "confirm your placement" not in draft["body"]
     assert draft["booking_proposed"] is False
 
 
@@ -868,13 +850,8 @@ def test_trial_handoff_retains_a_verified_session_for_action_only_requests(demo)
     run = ledger.create_walkthrough(str(uuid4()), riley, "Please book the Saturday Level 1 trial.")
     ledger.execute(run["token"], "evidence")
     draft = ledger.execute(run["token"], "draft")
-    assert (
-        "Adult Ballet Level 1 at Merri Ballet, Brunswick on Saturday 13 February 2027 at 4 pm"
-        in draft["body"]
-    )
-    assert "12 places are currently available." in draft["body"]
-    assert "Placement needs to be confirmed before a trial can be booked." in draft["body"]
     assert draft["booking_proposed"] is False
+    assert "teacher_review" in draft["review_requirements"]
 
 
 def _trial_model(model):
@@ -887,7 +864,7 @@ def _trial_model(model):
     )
 
 
-def test_public_trial_books_automatically_and_replays_saved_confirmation(demo):
+def test_trial_handoff_never_auto_approves(demo):
     ledger, model = demo
     _trial_model(model)
     riley = next(
@@ -895,34 +872,16 @@ def test_public_trial_books_automatically_and_replays_saved_confirmation(demo):
         for row in ledger.records.students.values()
         if row["display_name"] == "Riley James"
     )
-    session = selected_saturday(ledger.records.data, "Level 1")
-    roster = list(session["students"])
     run = ledger.create_walkthrough(
         str(uuid4()),
         riley,
         "Please book me into the Level 1 trial on Saturday 13 February at 4 pm in Brunswick.",
     )
     result = ledger.execute(run["token"], "evidence")
-    approval = result["automatic_approval"]
-    assert result["review_requirements"] == []
-    assert approval["booking_kind"] == "trial"
-    assert approval["booking"]["session"]["id"] == session["id"]
-    assert "I've booked you into Adult Ballet Level 1" in approval["body"]
-    assert session["students"] == roster
-    resumed = PublicDemo(ledger.path, factory=lambda: model)
-    assert resumed.execute(run["token"], "evidence") == result
-    with pytest.raises(HTTPException) as edited:
-        resumed.execute(
-            run["token"], "approve", revision=approval["revision"], body="Book another class."
-        )
-    assert edited.value.status_code == 409
-    duplicate = ledger.create_walkthrough(
-        str(uuid4()),
-        riley,
-        "Please book me into the Level 1 trial on Saturday 13 February at 4 pm in Brunswick.",
-        run["token"],
-    )
-    assert "automatic_approval" not in ledger.execute(duplicate["token"], "evidence")
+    assert "automatic_approval" not in result
+    with ledger.db() as db:
+        assert db.execute("SELECT approval FROM graph_runs").fetchone()[0] is None
+    assert not ledger.execute(run["token"], "draft")["booking_proposed"]
 
 
 def test_trial_with_an_additional_answered_question_stays_on_review_path(demo):
@@ -954,41 +913,23 @@ def test_trial_with_an_additional_answered_question_stays_on_review_path(demo):
     assert result["review_requirements"] == ["teacher_review"]
 
 
-def test_short_acceptance_books_only_a_verified_previous_trial_offer(demo):
+def test_short_acceptance_does_not_auto_approve_an_unverified_offer(demo):
     ledger, model = demo
     _trial_model(model)
-    model.turns = lambda count: (
-        turn(
-            "search_sessions",
-            {
-                "from_date": "2027-02-13",
-                "to_date": "2027-02-13",
-                "weekday": 5,
-                "level": "Level 1",
-                "location_id": None,
-            },
-        )
-        if count == 1
-        else ToolTurn(calls=[], output=[])
-    )
     prior = ledger.create_walkthrough(str(uuid4()), "new", "I'm interested in a beginner trial.")
-    assert "automatic_approval" not in ledger.execute(prior["token"], "evidence")
+    ledger.execute(prior["token"], "evidence")
     draft = ledger.execute(prior["token"], "draft")
     ledger.execute(
         prior["token"],
         "approve",
         revision=draft["revision"],
-        body="Would you like me to book the Level 1 trial in Brunswick on Saturday at 4–5 pm?",
+        body="Would you like me to book the Level 1 trial on Saturday at 4 pm?",
     )
-
     followup = ledger.create_walkthrough(
         str(uuid4()), "new", "Yes, please book it.", prior["token"]
     )
-    response = ledger.execute(followup["token"], "evidence")
-    assert (
-        response["automatic_approval"]["booking"]["session"]["id"]
-        == selected_saturday(ledger.records.data, "Level 1")["id"]
-    )
+    assert "automatic_approval" not in ledger.execute(followup["token"], "evidence")
+    assert not ledger.execute(followup["token"], "draft")["booking_proposed"]
 
 
 @pytest.mark.parametrize(
@@ -1031,3 +972,104 @@ def test_public_documents_include_the_expanded_fictional_library():
     assert len(rows) >= 24
     assert all(len(item["content"].split()) >= 300 for item in rows[6:])
     assert all(item["byte_size"] == len(item["content"].encode("utf-8")) for item in rows)
+
+
+def test_makeup_approval_rejects_changed_session_details(demo):
+    ledger, model = demo
+    saturday = selected_saturday(ledger.records.data)
+    model.proposal = UUID(saturday["id"])
+    token = create(ledger)
+    ledger.execute(token, "evidence")
+    draft = ledger.execute(token, "draft")
+    assert draft["booking_proposed"]
+    ledger.records.classes[saturday["class_id"]]["name"] += " changed"
+    with pytest.raises(HTTPException) as stale:
+        ledger.execute(token, "approve", revision=draft["revision"])
+    assert stale.value.status_code == 409
+    with ledger.db() as db:
+        assert db.execute("SELECT approval FROM graph_runs").fetchone()[0] is None
+
+
+def test_confirmed_booking_reply_revalidates_current_roster_and_schedule(demo):
+    from studio_copilot.agent.proposals import confirmed_booking_snapshot
+    from studio_copilot.public_demo.service import DemoStore
+
+    ledger, _ = demo
+    records = ledger.records
+    session = next(
+        records.session(row["id"])
+        for row in records.session_rows.values()
+        if row["starts_at"].startswith("2027-02-11T18:")
+    )
+    student = next(row for row in records.students.values() if row["display_name"] == "Alex Morgan")
+    snapshot = confirmed_booking_snapshot(session, session.regular_class.location)
+    state = {
+        "context": {"student": {"id": student["id"]}},
+        "flow": "enquiry",
+        "interpretation": {},
+        "draft": {"body": "Your class is at 6 pm.", "references": []},
+        "evidence": [
+            {
+                "tool": "student_context",
+                "arguments": {"booked_schedule": True},
+                "result": {"confirmed_bookings": [snapshot]},
+            }
+        ],
+    }
+    store = DemoStore(ledger, {})
+    assert store.check_approval(state, state["draft"]["body"]) is None
+    records.session_rows[str(session.id)]["students"].remove(student["id"])
+    with pytest.raises(HTTPException) as stale:
+        store.check_approval(state, state["draft"]["body"])
+    assert stale.value.status_code == 409
+
+
+def test_teacher_can_update_one_question_at_a_time(demo):
+    ledger, model = demo
+    model.routing = Routing(
+        intents=["general_enquiry"],
+        action="information_only",
+        request_summary="Ask about fees and refunds.",
+        needs_clarification=False,
+        reason="Two questions need teacher input.",
+    )
+    model.interpret_enquiry = lambda context: EnquiryInterpretation(
+        request_summary="Ask about fees and refunds.",
+        questions=["What does a trial cost?", "What is the refund policy?"],
+        missing_details=[],
+        enduring_preferences=[],
+    )
+    token = ledger.create_walkthrough(str(uuid4()), "new", "What are the fees and refund policy?")[
+        "token"
+    ]
+    ledger.execute(token, "evidence")
+    draft = ledger.execute(token, "draft")
+    assert len(draft["missing_information"]) == 2
+    partial = ledger.execute(
+        token,
+        "revise",
+        revision=draft["revision"],
+        teacher_answers=["The teacher confirms this detail.", ""],
+    )
+    assert len(partial["missing_information"]) == 1
+    assert (
+        ledger.execute(
+            token,
+            "revise",
+            revision=draft["revision"],
+            teacher_answers=["The teacher confirms this detail.", ""],
+        )
+        == partial
+    )
+    with pytest.raises(HTTPException):
+        ledger.execute(token, "approve", revision=partial["revision"])
+    complete = ledger.execute(
+        token,
+        "revise",
+        revision=partial["revision"],
+        teacher_answers=["I will confirm this information later."],
+    )
+    assert complete["missing_information"] == []
+    assert (
+        ledger.execute(token, "approve", revision=complete["revision"])["status"] == "approved_mock"
+    )

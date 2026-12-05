@@ -232,13 +232,19 @@ def _prior_trial(db, student_id):
     )
 
 
-def _trial_candidate(reader, source, parsed):
+def _trial_candidate(reader, source, parsed, previous_offer=None):
     text = latest_text(source.body)
     quote = parsed.get("request_quote")
     if not quote or quote.casefold() not in text.casefold() or CONDITIONAL.search(text):
         return None
     if parsed.get("accepts_offer"):
-        return _previous_offer(reader.db, source) if ACCEPT.fullmatch(text) else None
+        if not ACCEPT.fullmatch(text):
+            return None
+        return (
+            previous_offer(source)
+            if previous_offer is not None
+            else _previous_offer(reader.db, source)
+        )
     clause = _booking_clause(text, quote)
     if clause is None:
         return None
@@ -308,48 +314,73 @@ def _placement_allowed(student, session, policy, feedback):
 def gather_action(engine, state):
     context = state["context"]
     student_id, source_id = UUID(context["student"]["id"]), UUID(context["source"]["id"])
-    flow, parsed = state["flow"], state["interpretation"]
-    now = datetime.now(UTC)
     with Session(engine) as db:
         reader = WorkspaceMakeupReader(db, student_id, source_id, context["policy"])
-        source = reader.source(source_id)
-        needs_placement = False
-        if flow == "absence_notice":
-            session, issue = _absence(reader, source, parsed)
-        else:
-            session = _trial_candidate(reader, source, parsed)
-            issue = "Ask the student to confirm one trial class, date and start time."
-            if session:
-                issue = session_booking_issue(db, student_id, session, now)
-                if _prior_trial(db, student_id):
-                    issue = "A first trial is already recorded. The teacher can review any changes."
-                student = require(db, Student, student_id)
-                if not issue and not _placement_allowed(
-                    student, session, context["policy"], state.get("feedback", "")
-                ):
-                    needs_placement = True
-                    issue = (
-                        "Confirm the level and prerequisites in revision feedback. Enter "
-                        f"Trial placement confirmed: {session.regular_class.name}"
-                    )
-        details = _details(session) if session else None
-        result = {
-            "kind": flow,
-            "session": details,
-            "issue": issue,
-            "needs_placement": needs_placement,
-            "source_id": str(source.id),
-            "source_digest": _notice_digest(source),
-            "references": ["message:" + str(source.id)]
-            + (["session:" + str(session.id)] if session else []),
-        }
-        if flow == "trial_booking" and session and not issue:
-            result["placement_feedback"] = state.get("feedback", "")
-        if flow == "absence_notice" and session and not issue:
-            result["already_recorded"] = approved_absence(db, student_id, session.id) is not None
-            result["releases_seat"] = not result["already_recorded"] and _absence_is_future(
-                session, source, now
-            )
+        return gather_action_from_reader(
+            reader,
+            state,
+            now=datetime.now(UTC),
+            booking_issue=lambda session, now: session_booking_issue(db, student_id, session, now),
+            prior_trial=lambda: bool(_prior_trial(db, student_id)),
+            student=lambda: require(db, Student, student_id),
+            absence_recorded=lambda session: (
+                approved_absence(db, student_id, session.id) is not None
+            ),
+        )
+
+
+def gather_action_from_reader(
+    reader,
+    state,
+    *,
+    now,
+    booking_issue,
+    prior_trial,
+    student,
+    absence_recorded,
+    previous_offer=None,
+):
+    """Apply the same action checks to a record reader and its persistence adapter."""
+    context = state["context"]
+    source_id = UUID(context["source"]["id"])
+    flow, parsed = state["flow"], state["interpretation"]
+    source = reader.source(source_id)
+    needs_placement = False
+    if flow == "absence_notice":
+        session, issue = _absence(reader, source, parsed)
+    else:
+        session = _trial_candidate(reader, source, parsed, previous_offer)
+        issue = "Ask the student to confirm one trial class, date and start time."
+        if session:
+            issue = booking_issue(session, now)
+            if prior_trial():
+                issue = "A first trial is already recorded. The teacher can review any changes."
+            if not issue and not _placement_allowed(
+                student(), session, context["policy"], state.get("feedback", "")
+            ):
+                needs_placement = True
+                issue = (
+                    "Confirm the level and prerequisites in revision feedback. Enter "
+                    f"Trial placement confirmed: {session.regular_class.name}"
+                )
+    details = _details(session) if session else None
+    result = {
+        "kind": flow,
+        "session": details,
+        "issue": issue,
+        "needs_placement": needs_placement,
+        "source_id": str(source.id),
+        "source_digest": _notice_digest(source),
+        "references": ["message:" + str(source.id)]
+        + (["session:" + str(session.id)] if session else []),
+    }
+    if flow == "trial_booking" and session and not issue:
+        result["placement_feedback"] = state.get("feedback", "")
+    if flow == "absence_notice" and session and not issue:
+        result["already_recorded"] = absence_recorded(session)
+        result["releases_seat"] = not result["already_recorded"] and _absence_is_future(
+            session, source, now
+        )
     return {
         "evidence": [{"tool": "verify_session_action", "arguments": {}, "result": result}],
         "warnings": [issue] if issue else [],
@@ -421,6 +452,17 @@ def _offer_text(session):
 
 
 def trial_offer(engine, state, draft):
+    student_id = UUID(state["context"]["student"]["id"])
+    with Session(engine) as db:
+        return trial_offer_from_records(
+            state,
+            draft,
+            lambda session_id: db.get(ClassSession, UUID(session_id)),
+            lambda session: session_booking_issue(db, student_id, session, datetime.now(UTC)),
+        )
+
+
+def trial_offer_from_records(state, draft, get_session, booking_issue):
     source = latest_text(state["context"]["source"]["body"])
     if (
         state.get("flow") != "enquiry"
@@ -439,13 +481,11 @@ def trial_offer(engine, state, draft):
     ids = {item["id"] for result in searches for item in result.get("items", [])}
     if len(ids) != 1:
         return None
-    with Session(engine) as db:
-        session = db.get(ClassSession, UUID(next(iter(ids))))
-        student_id = UUID(state["context"]["student"]["id"])
-        if not session or session_booking_issue(db, student_id, session, datetime.now(UTC)):
-            return None
-        draft.body = f"{draft.body.rstrip()}\n\n{_offer_text(session)}"
-        return _details(session)
+    session = get_session(next(iter(ids)))
+    if not session or booking_issue(session):
+        return None
+    draft.body = f"{draft.body.rstrip()}\n\n{_offer_text(session)}"
+    return _details(session)
 
 
 def commit_action(db, run, proposal, body):
