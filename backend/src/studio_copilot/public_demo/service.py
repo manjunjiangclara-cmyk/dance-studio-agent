@@ -1,12 +1,11 @@
 """Drive the shared workflow with a private SQLite ledger and fictional records."""
 
 import json
-import re
 import secrets
 import sqlite3
 import time
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid5
@@ -20,45 +19,19 @@ from studio_copilot.administration.service import AdministrationError
 from studio_copilot.agent.contracts import Review
 from studio_copilot.agent.makeup import evidence_result, validated_candidate_ids
 from studio_copilot.agent.openai_model import OpenAIModel
+from studio_copilot.agent.persistence.store import update_memory
+from studio_copilot.agent.proposals import confirmed_booking_snapshot, validate_booking_snapshot
 from studio_copilot.agent.question_resolutions import require_resolved_questions
 from studio_copilot.agent.review_requirements import review_requirements
+from studio_copilot.agent.thread_context import prepare_thread_context
 from studio_copilot.agent.workflow.graph import Workflow
-from studio_copilot.public_demo.records import CASES, FictionalRecords
-from studio_copilot.public_demo.trial_booking import TRIAL, latest_text, previous_offer, trial_draft
+from studio_copilot.public_demo.records import CASES, FictionalRecords, model_context
 
 DAILY_RUN_LIMIT = 20
 EXPIRES_IN = 3600
 LEASE_SECONDS = 300
 MAX_ATTEMPTS = 2
 MAX_REVISION_ATTEMPTS = 20
-
-DEMO_SIGNOFF = re.compile(
-    r"(?im)(?:^|\n)[ \t]*(?:best(?: regards)?|kind regards|warm regards|regards|"
-    r"warmly|sincerely|cheers|thanks|thank you)[,.!]?[ \t]*"
-    r"(?:\n[ \t]*[^\n]{1,80}[ \t]*)?[ \t]*\Z"
-)
-
-
-def unsigned_demo_draft(body, state):
-    """Remove generated sign-offs while preserving staff edits and booking wording."""
-    body = DEMO_SIGNOFF.sub("", body).rstrip()
-    name = str(state.get("context", {}).get("student", {}).get("name") or "").strip()
-    aliases = {
-        "[your name]",
-        "[teacher name]",
-        "[teacher's name]",
-        "[studio name]",
-        "merri ballet",
-        "merri ballet team",
-        "the merri ballet team",
-        "studio team",
-    }
-    if name and name.casefold() != "new enquirer":
-        aliases.update({name.casefold(), name.split()[0].casefold()})
-    paragraphs = body.rsplit("\n\n", 1)
-    if len(paragraphs) == 2 and paragraphs[-1].strip().casefold() in aliases:
-        body = paragraphs[0].rstrip()
-    return body or "Thanks for your message."
 
 
 def evidence_questions(state):
@@ -148,6 +121,53 @@ def supporting_evidence(state):
     return list(dict.fromkeys(evidence))
 
 
+class DemoModel:
+    """Keep simulated persistence metadata outside the shared model inputs."""
+
+    def __init__(self, model):
+        self.model = model
+
+    def __getattr__(self, name):
+        value = getattr(self.model, name)
+        if not callable(value):
+            return value
+
+        def invoke(context, *args, **kwargs):
+            return value(
+                model_context(context) if isinstance(context, dict) else context, *args, **kwargs
+            )
+
+        return invoke
+
+
+class TimedRecords:
+    """Read fictional records at the current virtual time for each graph node."""
+
+    def __init__(self, records, now):
+        self.records, self.now = records, now
+
+    def _context(self, context):
+        return {**context, "demo_now": self.now().isoformat()}
+
+    def _state(self, state):
+        return {**state, "context": self._context(state["context"])}
+
+    def makeup(self, state):
+        return self.records.makeup(self._state(state))
+
+    def session_action(self, state):
+        return self.records.session_action(self._state(state))
+
+    def documents(self, state):
+        return self.records.documents(self._state(state))
+
+    def trial_offer(self, state, draft):
+        return self.records.trial_offer(self._state(state), draft)
+
+    def tools(self, context):
+        return self.records.tools(self._context(context))
+
+
 class PublicDemo:
     def __init__(
         self,
@@ -181,8 +201,14 @@ class PublicDemo:
                 db.execute(
                     "ALTER TABLE graph_runs ADD COLUMN revision_attempts INTEGER NOT NULL DEFAULT 0"
                 )
+            if "closed" not in columns:
+                db.execute("ALTER TABLE graph_runs ADD COLUMN closed INTEGER NOT NULL DEFAULT 0")
+            if "student_memory" not in columns:
+                db.execute("ALTER TABLE graph_runs ADD COLUMN student_memory TEXT")
             if "revision_answers" not in columns:
                 db.execute("ALTER TABLE graph_runs ADD COLUMN revision_answers TEXT")
+            if "finalized" not in columns:
+                db.execute("ALTER TABLE graph_runs ADD COLUMN finalized INTEGER NOT NULL DEFAULT 0")
 
             db.execute("""CREATE TABLE IF NOT EXISTS walkthrough_inputs (
                 request_id TEXT PRIMARY KEY, student TEXT NOT NULL, email_body TEXT NOT NULL,
@@ -230,7 +256,8 @@ class PublicDemo:
         )
         db.executemany(
             "UPDATE graph_runs SET teacher_answers = NULL, draft = NULL, interpretation = NULL, "
-            "evidence = NULL, decision = NULL, approval = NULL WHERE request_id = ?",
+            "evidence = NULL, decision = NULL, approval = NULL, student_memory = NULL, "
+            "revision_answers = NULL WHERE request_id = ?",
             [(x,) for x in expired],
         )
         db.execute(
@@ -273,9 +300,17 @@ class PublicDemo:
                 if previous is None:
                     raise HTTPException(410, "This walkthrough conversation is no longer active.")
                 self._require_current(previous)
-                if previous["student"] != student or not previous["approval"]:
+                if previous["student"] != student or not (
+                    previous["approval"] or previous["closed"]
+                ):
                     raise HTTPException(
-                        409, "Continue with the same sender after approving the reply."
+                        409, "Continue with the same sender after reviewing the reply."
+                    )
+                if previous["busy_until"] > now or (
+                    previous["approval"] and not previous["finalized"]
+                ):
+                    raise HTTPException(
+                        409, "The previous approval is still finalizing. Retry it first."
                     )
             previous_id = previous["request_id"] if previous is not None else None
             row = db.execute(
@@ -327,11 +362,16 @@ class PublicDemo:
             )
             if scenario == "walkthrough":
                 prior = json.loads(previous["context"]) if previous is not None else None
-                approval = json.loads(previous["approval"]) if previous is not None else {}
+                approval = (
+                    json.loads(previous["approval"]) if previous and previous["approval"] else {}
+                )
+                if prior is not None and previous["student_memory"]:
+                    prior["student"].update(json.loads(previous["student_memory"]))
                 reply = approval.get("body")
-                prior_evidence = json.loads(previous["evidence"]) if previous is not None else ()
-                offer = (
-                    previous_offer(self.records, prior, reply, prior_evidence) if prior else None
+                previous_draft = (
+                    json.loads(previous["draft"])
+                    if previous and previous["draft"] and previous["approval"]
+                    else {}
                 )
                 context = self.records.walkthrough_context(
                     student,
@@ -339,22 +379,51 @@ class PublicDemo:
                     email_body,
                     prior=prior,
                     reply=reply,
-                    prior_evidence=prior_evidence,
+                    reply_id=(
+                        str(uuid5(UUID(previous_id), "demo-teacher-response"))
+                        if previous_id
+                        else None
+                    ),
+                    now=self.records.now
+                    + timedelta(seconds=max(0, now - (previous["created"] if previous else now))),
                 )
-                context["previous_trial_offer"] = offer
-                context["trial_interest"] = bool(
-                    context.get("trial_interest") or TRIAL.search(latest_text(email_body))
+                offer = previous_draft.get("trial_offer")
+                context["previous_trial_offer"] = (
+                    {"session": offer, "body": reply}
+                    if offer and reply == previous_draft.get("body")
+                    else None
                 )
-                if approval.get("booking_kind") == "trial":
-                    context.setdefault("simulated_trials", []).append(
-                        approval["booking"]["session"]["id"]
-                    )
+                if action := approval.get("action"):
+                    context.setdefault("simulated_actions", []).append(action)
+                    if action["kind"] == "absence_notice" and action.get("releases_seat"):
+                        context["confirmed_bookings"] = [
+                            booking
+                            for booking in context.get("confirmed_bookings", [])
+                            if booking["session_id"] != action["session"]["id"]
+                        ]
+                    if action["kind"] == "makeup_booking":
+                        session = self.records.session(action["session"]["id"])
+                        context.setdefault("confirmed_bookings", []).append(
+                            {
+                                "session_id": str(session.id),
+                                "class_name": session.regular_class.name,
+                                "starts_at": session.starts_at.isoformat(),
+                                "location_name": session.regular_class.location.name,
+                                "status": "confirmed",
+                                "approved_response_id": str(
+                                    uuid5(UUID(previous_id), "demo-teacher-response")
+                                ),
+                            }
+                        )
                 db.execute(
                     "INSERT INTO walkthrough_inputs (request_id, student, email_body, "
                     "previous_run, context) VALUES (?, ?, ?, ?, ?)",
                     (request_id, student, email_body, previous_id, json.dumps(context)),
                 )
         return {"token": token, "scenario": scenario}
+
+    def virtual_now(self, row):
+        return self.records.now + timedelta(seconds=max(0, self.clock() - row["created"]))
 
     def _require_current(self, row):
         now = self.clock()
@@ -390,12 +459,39 @@ class PublicDemo:
                 )
 
     def execute(
-        self, token, stage, *, teacher_answers=(), revision=None, body=None, draft_preview=None
+        self,
+        token,
+        stage,
+        *,
+        teacher_answers=(),
+        revision=None,
+        body=None,
+        feedback=None,
+        regenerate=False,
+        draft_preview=None,
     ):
-        if stage not in {"evidence", "draft", "revise", "approve"}:
+        if stage not in {"evidence", "draft", "revise", "approve", "close"}:
             raise ValueError("Invalid demo stage")
         with self._lease(token) as row:
-            model = (
+            if stage == "close":
+                if (
+                    row["decision"]
+                    or row["approval"]
+                    or not row["draft"]
+                    or revision != row["revision"]
+                ):
+                    raise HTTPException(409, "Closing must match the current unapproved draft.")
+                with self.db() as db:
+                    db.execute(
+                        "UPDATE graph_runs SET closed = 1 WHERE request_id = ?",
+                        (row["request_id"],),
+                    )
+                with self.checkpoints() as saver:
+                    saver.delete_thread(row["request_id"])
+                return {"status": "closed", "revision": revision}
+            if row["closed"]:
+                raise HTTPException(409, "This review has been closed.")
+            model = DemoModel(
                 self.factory(draft_preview=draft_preview)
                 if draft_preview is not None and self.factory is OpenAIModel
                 else self.factory()
@@ -408,12 +504,19 @@ class PublicDemo:
                         None,
                         model,
                         store=store,
-                        records=self.records,
-                        evidence_review=evidence_questions,
-                        draft_override=lambda state: trial_draft(self.records, state),
-                        draft_transform=unsigned_demo_draft,
+                        records=TimedRecords(self.records, lambda: self.virtual_now(row)),
                     ).compile(saver)
-                    return self._drive(graph, config, row, stage, teacher_answers, revision, body)
+                    return self._drive(
+                        graph,
+                        config,
+                        row,
+                        stage,
+                        teacher_answers,
+                        revision,
+                        body,
+                        feedback,
+                        regenerate,
+                    )
             except AdministrationError as error:
                 raise HTTPException(error.status, error.message) from error
             except HTTPException:
@@ -428,70 +531,68 @@ class PublicDemo:
                 if client is not None:
                     client.close()
 
-    def _drive(self, graph, config, row, stage, teacher_answers, revision, body):
+    def _drive(
+        self,
+        graph,
+        config,
+        row,
+        stage,
+        teacher_answers,
+        revision,
+        body,
+        feedback=None,
+        regenerate=False,
+    ):
         snapshot = graph.get_state(config)
         state = snapshot.values
         interrupts = [interrupt.value for task in snapshot.tasks for interrupt in task.interrupts]
-        at_evidence = any(value.get("stage") == "evidence" for value in interrupts)
         if stage == "evidence":
-            if (
-                row["approval"]
-                and (saved := json.loads(row["approval"])).get("booking_kind") == "trial"
-            ):
-                return self._automatic_trial_result(saved)
-            if not at_evidence and not state.get("draft"):
+            if not state.get("draft"):
                 self._attempt(row, "evidence")
                 graph.invoke(None if state else {"run_id": row["request_id"]}, config)
                 state = graph.get_state(config).values
-            questions = evidence_questions(state)
-            if not questions and (proposal := trial_draft(self.records, state)) is not None:
-                if not state.get("draft"):
-                    self._drive(graph, config, row, "draft", (), None, None)
-                    state = graph.get_state(config).values
-                if proposal.references == state["draft"].get("references"):
-                    trial_approval = self._drive(
-                        graph, config, row, "approve", (), state["attempt"], proposal.body
-                    )
-                    return self._automatic_trial_result(trial_approval)
             return {
                 "evidence": supporting_evidence(state),
-                "missing_information": [item["label"] for item in questions],
+                "missing_information": [],
                 "review_requirements": review_requirements(
                     state.get("flow"),
                     state.get("interpretation", {}),
                     state.get("evidence", []),
                     state.get("draft"),
-                    missing_teacher_information=bool(questions and not state.get("draft")),
                 ),
                 "model": self.model_name,
             }
         if stage == "draft":
+            if teacher_answers or feedback:
+                raise HTTPException(422, "Apply teacher decisions using the revision step.")
             if not state or "evidence" not in state:
                 raise HTTPException(409, "Find supporting evidence before generating a draft.")
-            if row["teacher_answers"] is not None and json.loads(row["teacher_answers"]) != list(
-                teacher_answers
-            ):
-                raise HTTPException(409, "Retry with the original teacher answers.")
             if not state.get("draft"):
-                any_questions = evidence_questions(state)
-                resolutions = self._resolutions(any_questions, teacher_answers)
-                self._attempt(row, "draft", teacher_answers=teacher_answers)
-                graph.invoke(Command(resume=resolutions) if at_evidence else None, config)
-                state = graph.get_state(config).values
-            elif snapshot.next and not interrupts and not state.get("decision"):
-                graph.invoke(None, config)
-                state = graph.get_state(config).values
+                raise HTTPException(409, "The workflow did not produce a draft.")
             return self._draft_response(state)
         if stage == "revise":
+            answer_history = json.loads(row["revision_answers"] or "{}")
+            if isinstance(answer_history, list):
+                answer_history = {}
+            submitted = list(teacher_answers)
+            saved_revision = answer_history.get(str(revision))
+            decision = state.get("decision") or {}
+            if not interrupts and snapshot.next and decision.get("action") == "revise":
+                if (
+                    saved_revision is None
+                    or decision.get("expected_revision") != revision
+                    or saved_revision.get("answers") != submitted
+                    or saved_revision.get("feedback") != feedback
+                    or saved_revision.get("regenerate", False) != regenerate
+                ):
+                    raise HTTPException(409, "Retry with the original revision decisions.")
+                graph.invoke(None, config)
+                return self._draft_response(graph.get_state(config).values)
             if not state.get("draft") or not any(
                 "revision" in value and "draft" in value for value in interrupts
             ):
                 raise HTTPException(409, "There is no draft awaiting teacher answers.")
             questions = draft_teacher_questions(state)
-            answer_history = json.loads(row["revision_answers"] or "{}")
-            if isinstance(answer_history, list):
-                answer_history = {}
-            submitted = list(teacher_answers)
             resolved_ids = {
                 str(item["question_id"])
                 for item in [
@@ -506,27 +607,33 @@ class PublicDemo:
                 if (
                     previous_revision is not None
                     and previous_revision.get("answers") == submitted
+                    and previous_revision.get("feedback") == feedback
+                    and previous_revision.get("regenerate", False) == regenerate
                     and set(previous_revision.get("question_ids", [])) <= resolved_ids
                 ):
                     return self._draft_response(state)
                 raise HTTPException(409, "These teacher answers belong to an older draft revision.")
-            if not questions:
-                raise HTTPException(409, "This draft has no unresolved teacher questions.")
-            question_ids = [item["id"] for item in questions]
+            resolutions = self._resolutions(questions, teacher_answers) if teacher_answers else []
+            if not resolutions and not feedback and not regenerate:
+                raise HTTPException(409, "Provide revision feedback or teacher answers.")
+            question_ids = [str(item["question_id"]) for item in resolutions]
             revision_key = str(revision)
             saved_revision = answer_history.get(revision_key)
             if saved_revision is not None and (
                 saved_revision.get("answers") != submitted
                 or saved_revision.get("question_ids") != question_ids
+                or saved_revision.get("feedback") != feedback
+                or saved_revision.get("regenerate", False) != regenerate
             ):
                 raise HTTPException(409, "Retry with the original teacher answers.")
-            resolutions = self._resolutions(questions, teacher_answers)
             if saved_revision is None:
                 if row["revision_attempts"] >= MAX_REVISION_ATTEMPTS:
                     raise HTTPException(429, "This step has reached its retry limit.")
                 answer_history[revision_key] = {
                     "answers": submitted,
                     "question_ids": question_ids,
+                    "feedback": feedback,
+                    "regenerate": regenerate,
                 }
                 with self.db() as db:
                     db.execute(
@@ -538,10 +645,12 @@ class PublicDemo:
                 str(item["question_id"])
                 for item in state["draft"].get("question_resolutions") or []
             }
-            if any(item["id"] not in answered_ids for item in questions):
+            if feedback or regenerate or any(item["id"] not in answered_ids for item in questions):
                 review = Review(
                     action="revise",
                     expected_revision=state["attempt"],
+                    feedback=feedback,
+                    regenerate=regenerate,
                     question_resolutions=resolutions,
                 )
                 graph.invoke(Command(resume=review.model_dump(mode="json")), config)
@@ -554,6 +663,11 @@ class PublicDemo:
         if row["decision"] and json.loads(row["decision"]) != decision:
             raise HTTPException(409, "An approval for this draft is already in progress.")
         if row["approval"]:
+            # The action may be durable while the graph still needs to reconcile memory.
+            if interrupts:
+                graph.invoke(Command(resume=decision), config)
+            elif snapshot.next:
+                graph.invoke(None, config)
             return json.loads(row["approval"])
         store = DemoStore(self, row)
         # Prevent a publication between validation and the durable graph decision.
@@ -575,24 +689,17 @@ class PublicDemo:
                 ).fetchone()[0]
             return json.loads(saved)
 
-    def _automatic_trial_result(self, approval):
-        session = approval["booking"]["session"]
-        description = (
-            f"{session['className']}, {session['date']} at {session['time']}, {session['location']}"
-        )
-        return {
-            "evidence": [f"Verified trial: {description}."],
-            "missing_information": [],
-            "review_requirements": [],
-            "automatic_approval": approval,
-            "model": self.model_name,
-        }
-
     def _draft_response(self, state):
         return {
             "body": state["draft"]["body"],
             "revision": state["attempt"],
-            "booking_proposed": bool(state["draft"].get("booking_session_id")),
+            "booking_proposed": bool(
+                state["draft"].get("booking_session_id") or state["draft"].get("action_proposal")
+            ),
+            "action_proposal": state["draft"].get("action_proposal"),
+            "revision_guidance": evidence_result(state["evidence"], "verify_session_action").get(
+                "issue"
+            ),
             "missing_information": [item["label"] for item in draft_teacher_questions(state)],
             "review_requirements": review_requirements(
                 state.get("flow"), state["interpretation"], state["evidence"], state["draft"]
@@ -616,8 +723,8 @@ class PublicDemo:
 
     @staticmethod
     def _resolutions(questions, answers):
-        if len(answers) != len(questions) or any(not a.strip() or len(a) > 2000 for a in answers):
-            raise HTTPException(422, "Enter one answer or deferral for each question.")
+        if len(answers) != len(questions) or any(len(a) > 2000 for a in answers):
+            raise HTTPException(422, "Answers must correspond to the current questions.")
         return [
             {
                 "question_id": question["id"],
@@ -627,6 +734,7 @@ class PublicDemo:
                 "answer": None if answer == "I will confirm this information later." else answer,
             }
             for question, answer in zip(questions, answers, strict=True)
+            if answer.strip()
         ]
 
 
@@ -667,28 +775,94 @@ class DemoStore:
 
     def load_context(self, run_id):
         if self.row["scenario"] != "walkthrough":
-            return {**self.demo.records.context(self.row["scenario"]), "public_demo": True}
+            context = self.demo.records.context(self.row["scenario"])
+        else:
+            with self.demo.db() as db:
+                result = db.execute(
+                    "SELECT context FROM walkthrough_inputs WHERE request_id = ?", (run_id,)
+                ).fetchone()
+            context = json.loads(result["context"])
         with self.demo.db() as db:
-            result = db.execute(
-                "SELECT context FROM walkthrough_inputs WHERE request_id = ?", (run_id,)
-            ).fetchone()
-        return {**json.loads(result["context"]), "public_demo": True}
+            saved = db.execute(
+                "SELECT student_memory FROM graph_runs WHERE request_id = ?", (run_id,)
+            ).fetchone()[0]
+        if saved:
+            context["student"].update(json.loads(saved))
+        context["demo_now"] = self.demo.virtual_now(self.row).isoformat()
+        messages = [*context.get("history", []), *context.get("approved_replies", [])]
+
+        def ordering(message):
+            raw = self.demo.records.messages.get(message["id"], {})
+            return (
+                datetime.fromisoformat(message["occurred_at"]),
+                datetime.fromisoformat(raw.get("created_at", message["occurred_at"])),
+                message["id"],
+            )
+
+        messages.sort(key=ordering)
+        return {
+            **context,
+            "_demo_raw_messages": messages,
+            **prepare_thread_context(messages, context["source"]["id"]),
+        }
+
+    def _save_memory(self, run_id, source_id, summary, preferences, *, approved=False):
+        context = self.load_context(run_id)
+        memory, summary_text = update_memory(
+            context["student"].get("context"),
+            context["conversation_id"],
+            source_id,
+            summary,
+            preferences,
+            approved=approved,
+            request_source_id=context["source"]["id"],
+        )
+        with self.demo.db() as db:
+            db.execute(
+                "UPDATE graph_runs SET student_memory = ? WHERE request_id = ?",
+                (json.dumps({"context": memory, "ai_summary": summary_text}), run_id),
+            )
 
     def save_routing(self, run_id, routing, flow):
-        pass
+        with self.demo.db() as db:
+            prior = db.execute(
+                "SELECT interpretation FROM graph_runs WHERE request_id = ?", (run_id,)
+            ).fetchone()[0]
+            data = {**json.loads(prior or "{}"), "routing": routing, "flow": flow}
+            db.execute(
+                "UPDATE graph_runs SET interpretation = ? WHERE request_id = ?",
+                (json.dumps(data), run_id),
+            )
 
     def remember_student(self, run_id, interpretation, routing, flow):
-        data = {**interpretation.model_dump(mode="json"), "flow": flow}
+        context = self.load_context(run_id)
+        self._save_memory(
+            run_id,
+            context["source"]["id"],
+            interpretation.request_summary,
+            interpretation.enduring_preferences,
+        )
         with self.demo.db() as db:
+            prior = db.execute(
+                "SELECT interpretation FROM graph_runs WHERE request_id = ?", (run_id,)
+            ).fetchone()[0]
+            data = {
+                **json.loads(prior or "{}"),
+                **interpretation.model_dump(mode="json"),
+                "routing": routing,
+                "flow": flow,
+            }
             db.execute(
                 "UPDATE graph_runs SET interpretation = ? WHERE request_id = ?",
                 (json.dumps(data), run_id),
             )
 
     def save_revision_interpretation(self, run_id, interpretation):
-        prior = json.loads(self.row["interpretation"] or "{}")
-        data = {**interpretation.model_dump(mode="json"), "flow": prior.get("flow", "enquiry")}
         with self.demo.db() as db:
+            prior = db.execute(
+                "SELECT interpretation FROM graph_runs WHERE request_id = ?", (run_id,)
+            ).fetchone()[0]
+            data = {**json.loads(prior or "{}"), **interpretation.model_dump(mode="json")}
             db.execute(
                 "UPDATE graph_runs SET interpretation = ? WHERE request_id = ?",
                 (json.dumps(data), run_id),
@@ -730,6 +904,14 @@ class DemoStore:
                 engine.dispose()
 
     def check_approval(self, state, body):
+        if "created" in self.row.keys():
+            state = {
+                **state,
+                "context": {
+                    **state["context"],
+                    "demo_now": self.demo.virtual_now(self.row).isoformat(),
+                },
+            }
         draft = state["draft"]
         require_resolved_questions(
             SimpleNamespace(
@@ -772,11 +954,50 @@ class DemoStore:
             finally:
                 if engine is not None:
                     engine.dispose()
-        if any(ref.startswith("public-trial:") for ref in references):
-            trial = trial_draft(self.demo.records, state)
-            if trial is None or trial.references != references or body != trial.body:
-                raise HTTPException(409, "The verified trial session or confirmation changed.")
-            return trial.references[0].removeprefix("public-trial:")
+        records = self.demo.records.for_context(state["context"])
+        student_id = UUID(state["context"]["student"]["id"])
+        for entry in state["evidence"]:
+            if entry.get("tool") != "student_context" or not entry.get("arguments", {}).get(
+                "booked_schedule"
+            ):
+                continue
+            for booking in entry["result"]["confirmed_bookings"]:
+                try:
+                    session = records.session(booking["session_id"])
+                except (KeyError, ValueError):
+                    session = None
+                current = (
+                    confirmed_booking_snapshot(session, session.regular_class.location)
+                    if session and student_id in session.students
+                    else None
+                )
+                snapshot = {
+                    key: value for key, value in booking.items() if key != "approved_response_id"
+                }
+                if current != snapshot:
+                    raise HTTPException(
+                        409, "The confirmed makeup changed. Regenerate the schedule reply."
+                    )
+        action = draft.get("action_proposal")
+        if action:
+            verified = evidence_result(state["evidence"], "verify_session_action")
+            refreshed = evidence_result(
+                self.demo.records.session_action(state)["evidence"], "verify_session_action"
+            )
+            expected = {"kind": verified.get("kind"), "session": verified.get("session")}
+            if "releases_seat" in verified:
+                expected["releases_seat"] = verified["releases_seat"]
+            if (
+                verified.get("issue")
+                or verified.get("already_recorded")
+                or action != expected
+                or refreshed != verified
+                or body != draft["body"]
+            ):
+                raise HTTPException(
+                    409, "The action or confirmation changed. Regenerate the draft."
+                )
+            return action
         proposal = draft.get("booking_session_id")
         if not proposal:
             return
@@ -787,6 +1008,14 @@ class DemoStore:
         refreshed = self.demo.records.makeup(state)
         if UUID(proposal) not in validated_candidate_ids(refreshed["evidence"]):
             raise HTTPException(409, "The fictional session is no longer eligible.")
+        target = self.demo.records.for_context(state["context"]).session(proposal)
+        validate_booking_snapshot(
+            target,
+            target.regular_class.location,
+            state["context"]["student"].get("name"),
+            draft["body"],
+            state["evidence"],
+        )
 
     def approve(self, run_id, body):
         response_id = str(uuid5(UUID(run_id), "demo-teacher-response"))
@@ -801,24 +1030,43 @@ class DemoStore:
                 "interpretation": interpretation,
                 "flow": interpretation["flow"],
                 "context": self.load_context(run_id),
+                "feedback": evidence_result(
+                    json.loads(row["evidence"]), "verify_session_action"
+                ).get("placement_feedback", ""),
             }
             if row["approval"] is None:
                 # PublicDemo._drive holds the document approval guard across this
                 # graph invocation and the SQLite commit. Acquiring another shared
                 # lock here can deadlock behind a queued exclusive publisher.
-                trial_id = self.check_approval(state, body)
+                action = self.check_approval(state, body)
                 proposal = draft.get("booking_session_id")
                 approval = {
                     "status": "approved_mock",
                     "revision": row["revision"],
                     "body": body,
-                    "booking_simulated": bool(trial_id or proposal),
+                    "booking_simulated": bool(
+                        action and action["kind"] == "trial_booking" or proposal
+                    ),
                 }
-                if trial_id or proposal:
-                    approval["booking_kind"] = "trial" if trial_id else "makeup"
-                    approval["booking"] = self._booking(
-                        trial_id or proposal, state["context"]["student"]
-                    )
+                if action:
+                    verified = evidence_result(state["evidence"], "verify_session_action")
+                    approval["action"] = {
+                        **action,
+                        "source_id": verified["source_id"],
+                        "source_digest": verified["source_digest"],
+                    }
+                if action and action["kind"] == "trial_booking" or proposal:
+                    session_id = action["session"]["id"] if action else proposal
+                    approval["booking_kind"] = "trial" if action else "makeup"
+                    approval["booking"] = self._booking(session_id, state["context"]["student"])
+                    if proposal:
+                        approval["action"] = {
+                            "kind": "makeup_booking",
+                            "session": {"id": proposal},
+                            "absence_session_id": evidence_result(
+                                state["evidence"], "verify_makeup_request"
+                            ).get("absence_session_id"),
+                        }
                 db.execute(
                     "UPDATE graph_runs SET approval = ? WHERE request_id = ?",
                     (json.dumps(approval), run_id),
@@ -855,8 +1103,34 @@ class DemoStore:
             )["body"]
 
     def approved_booking(self, run_id):
-        # A simulated approval is never a confirmed booking in student memory.
-        return None
+        with self.demo.db() as db:
+            saved = db.execute(
+                "SELECT approval FROM graph_runs WHERE request_id = ?", (run_id,)
+            ).fetchone()[0]
+        approval = json.loads(saved) if saved else {}
+        if not approval.get("booking"):
+            return None
+        action = approval["action"]
+        context = self.load_context(run_id)
+        context["simulated_actions"] = [*context.get("simulated_actions", []), action]
+        records = self.demo.records.for_context(context)
+        try:
+            session = records.session(action["session"]["id"])
+        except (KeyError, ValueError):
+            return None
+        if UUID(context["student"]["id"]) not in session.students:
+            return None
+        return confirmed_booking_snapshot(session, session.regular_class.location)
 
     def remember_approval(self, run_id, memory):
-        pass
+        if memory is not None:
+            response_id = str(uuid5(UUID(run_id), "demo-teacher-response"))
+            self._save_memory(
+                run_id,
+                response_id,
+                memory.request_summary,
+                memory.enduring_preferences,
+                approved=True,
+            )
+        with self.demo.db() as db:
+            db.execute("UPDATE graph_runs SET finalized = 1 WHERE request_id = ?", (run_id,))

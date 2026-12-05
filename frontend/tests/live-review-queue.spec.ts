@@ -174,92 +174,35 @@ test("all unanswered emails share the same live review experience", async ({
   ).toBe(true);
 });
 
-test("new cases handle missing information and retry with the same run", async ({
-  page,
-}) => {
-  const calls: {
-    stage: string;
-    body: Record<string, unknown>;
-    token?: string;
-  }[] = [];
+test("new cases retry evidence with the same run", async ({ page }) => {
+  const calls: string[] = [];
   await mockStages(page, async (route) => {
-    const request = route.request();
-    const stage = new URL(request.url()).pathname.split("/").at(-1)!;
-    calls.push({
-      stage,
-      body: request.postDataJSON(),
-      token: request.headers().authorization,
-    });
+    const stage = new URL(route.request().url()).pathname.split("/").at(-1)!;
+    calls.push(stage);
     if (stage === "runs")
       return route.fulfill({ json: { token: "test-token" } });
-    if (stage === "evidence")
-      return route.fulfill({
-        json: {
-          evidence: [],
-          missing_information: ["Absence date", "Preferred date"],
-          route: "makeup",
-          model: "test",
-        },
-      });
-    if (stage === "approve")
-      return route.fulfill({
-        json: approveResponse(String(request.postDataJSON().body)),
-      });
-    if (calls.filter((call) => call.stage === "draft").length === 1)
+    if (
+      stage === "evidence" &&
+      calls.filter((value) => value === "evidence").length === 1
+    )
       return route.fulfill({
         status: 502,
         json: { detail: "Temporary failure" },
       });
-    return route.fulfill({
-      json: draftResponse("Please tell me the dates."),
-    });
+    if (stage === "evidence")
+      return route.fulfill({ json: { evidence: [], model: "test" } });
+    return route.fulfill({ json: draftResponse("Please tell me the dates.") });
   });
   await page.goto("/demo/reviews/live-noah");
   await page
     .getByRole("button", { name: "Generate draft", exact: true })
     .click();
-  await expect(page.getByLabel("Absence date answer")).toBeVisible();
-  await page
-    .getByLabel("Absence date answer")
-    .fill("I will confirm the absence date.");
-  await page
-    .getByLabel("Preferred date answer")
-    .fill("I will confirm the preferred date.");
-  await page
-    .getByRole("button", { name: "Generate draft", exact: true })
-    .click();
   await expect(page.getByRole("alert")).toContainText("Temporary failure");
-  await expect(page.getByLabel("Absence date answer")).toBeDisabled();
   await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(
     page.getByRole("textbox", { name: "Response", exact: true }),
   ).toHaveValue("Please tell me the dates.");
-  expect(calls.map((call) => call.stage)).toEqual([
-    "runs",
-    "evidence",
-    "draft",
-    "draft",
-  ]);
-  expect(calls[0].body).toEqual({
-    request_id: expect.any(String),
-    scenario: "noah",
-  });
-  expect(calls[2].body).toEqual({
-    teacher_answers: [
-      "I will confirm the absence date.",
-      "I will confirm the preferred date.",
-    ],
-  });
-  expect(calls[3].body).toEqual(calls[2].body);
-  expect(calls[3].token).toBe(calls[2].token);
-  await page.getByRole("button", { name: "Approve response" }).click();
-  await expect(
-    page.getByText(/Simulation complete. No email was sent/),
-  ).toBeVisible();
-  expect(calls.at(-1)).toMatchObject({
-    stage: "approve",
-    body: { revision: 1, body: "Please tell me the dates." },
-  });
+  expect(calls).toEqual(["runs", "evidence", "evidence", "draft"]);
 });
 
 test("a new case accepts empty evidence when no teacher input is needed", async ({
@@ -481,52 +424,49 @@ test("quota failure is visible without a fabricated response", async ({
   ).toBeEmpty();
 });
 
-test("document enquiry requires a teacher decision", async ({ page }) => {
-  let answers: string[] = [];
+test("document enquiry requires a teacher decision after drafting", async ({
+  page,
+}) => {
   await mockStages(page, async (route) => {
     const stage = new URL(route.request().url()).pathname.split("/").at(-1);
-    if (stage === "runs") await route.fulfill({ json: { token: "token" } });
-    else if (stage === "evidence")
-      await route.fulfill({
+    if (stage === "runs") return route.fulfill({ json: { token: "token" } });
+    if (stage === "evidence")
+      return route.fulfill({
+        json: { evidence: ["Fee is unknown"], model: "test" },
+      });
+    if (stage === "draft")
+      return route.fulfill({
         json: {
-          evidence: ["Fee is unknown"],
+          ...draftResponse("I cannot confirm the fee."),
           missing_information: ["Trial fee"],
-          model: "test",
+          review_requirements: ["teacher_input"],
         },
       });
-    else if (stage === "draft") {
-      answers = route.request().postDataJSON().teacher_answers;
-      await route.fulfill({ json: draftResponse("I will confirm the fee.") });
-    } else {
-      await route.fulfill({ json: approveResponse("I will confirm the fee.") });
+    if (stage === "revise") {
+      expect(route.request().postDataJSON().teacher_answers).toEqual([
+        DEMO_DEFER,
+      ]);
+      return route.fulfill({
+        json: { ...draftResponse("I will confirm the fee."), revision: 2 },
+      });
     }
+    return route.fulfill({
+      json: { ...approveResponse("I will confirm the fee."), revision: 2 },
+    });
   });
   await page.goto("/demo/reviews/live-document");
-  await expect(
-    page
-      .getByRole("list", { name: "Student email conversation" })
-      .getByRole("listitem"),
-  ).toHaveCount(1);
   await page
     .getByRole("button", { name: "Generate draft", exact: true })
     .click();
-  await expect(
-    page.getByRole("button", { name: "Generate draft" }),
-  ).toBeDisabled();
   await page.getByRole("checkbox", { name: "Confirm later" }).check();
-  await page.getByRole("button", { name: "Generate draft" }).click();
+  await page.getByRole("button", { name: "Update draft" }).click();
   await expect(
     page.getByRole("textbox", { name: "Response", exact: true }),
   ).toHaveValue("I will confirm the fee.");
-  expect(answers).toEqual([DEMO_DEFER]);
   await page.getByRole("button", { name: "Approve response" }).click();
-  await expect(page.getByRole("separator")).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Approved", exact: true }),
   ).toBeDisabled();
-  await expect(
-    page.getByRole("heading", { name: "Booking confirmed" }),
-  ).toHaveCount(0);
 });
 
 test("an interrupted revision keeps the draft and retries the same teacher answers", async ({
@@ -786,7 +726,6 @@ test("policy evidence links to the fictional original and its version", async ({
       await route.fulfill({
         json: {
           evidence: [fact],
-          missing_information: ["Trial fee"],
           model: "test",
         },
       });
@@ -796,8 +735,6 @@ test("policy evidence links to the fictional original and its version", async ({
   await page
     .getByRole("button", { name: "Generate draft", exact: true })
     .click();
-  await page.getByRole("checkbox", { name: "Confirm later" }).check();
-  await page.getByRole("button", { name: "Generate draft" }).click();
   const card = page.locator(".live-evidence-card");
   await expect(card).toContainText(
     "Comfortable clothes and socks are suitable",
@@ -812,47 +749,340 @@ test("policy evidence links to the fictional original and its version", async ({
   await expect(card.getByText(policy, { exact: true })).toBeVisible();
 });
 
-test("a failed document draft explains its locked decision and retries the same answer", async ({
+test("a failed revision retries the same teacher decision", async ({
   page,
 }) => {
   const answers: string[][] = [];
-  let runs = 0;
   await mockStages(page, async (route) => {
     const stage = new URL(route.request().url()).pathname.split("/").at(-1);
-    if (stage === "runs") {
-      runs++;
-      await route.fulfill({ json: { token: "token" } });
-    } else if (stage === "evidence")
-      await route.fulfill({
+    if (stage === "runs") return route.fulfill({ json: { token: "token" } });
+    if (stage === "evidence")
+      return route.fulfill({
+        json: { evidence: ["Fee unknown"], model: "test" },
+      });
+    if (stage === "draft")
+      return route.fulfill({
         json: {
-          evidence: ["Fee unknown"],
+          ...draftResponse("Cannot confirm."),
           missing_information: ["Trial fee"],
-          model: "test",
+          review_requirements: ["teacher_input"],
         },
       });
-    else {
-      answers.push(route.request().postDataJSON().teacher_answers);
-      await route.fulfill(
-        answers.length === 1
-          ? { status: 502, json: { detail: "Try again" } }
-          : { json: draftResponse("I will confirm.") },
-      );
-    }
+    answers.push(route.request().postDataJSON().teacher_answers);
+    return route.fulfill(
+      answers.length === 1
+        ? { status: 502, json: { detail: "Try again" } }
+        : { json: { ...draftResponse("I will confirm."), revision: 2 } },
+    );
   });
   await page.goto("/demo/reviews/live-document");
   await page
     .getByRole("button", { name: "Generate draft", exact: true })
     .click();
   await page.getByRole("checkbox", { name: "Confirm later" }).check();
-  await page.getByRole("button", { name: "Generate draft" }).click();
+  await page.getByRole("button", { name: "Update draft" }).click();
   await expect(page.getByRole("alert")).toContainText("Try again");
-  await expect(
-    page.getByRole("checkbox", { name: "Confirm later" }),
-  ).toBeDisabled();
   await page.getByRole("button", { name: "Retry" }).click();
   await expect(page.getByRole("textbox", { name: "Response" })).toHaveValue(
     "I will confirm.",
   );
   expect(answers).toEqual([[DEMO_DEFER], [DEMO_DEFER]]);
-  expect(runs).toBe(1);
+});
+
+for (const action of [
+  {
+    kind: "absence_notice",
+    releases_seat: true,
+    heading: "Proposed booking cancellation",
+    button: "Approve and cancel booking",
+  },
+  {
+    kind: "trial_booking",
+    releases_seat: false,
+    heading: "Proposed trial booking",
+    button: "Approve and book trial",
+  },
+] as const) {
+  test(`review requires approval for ${action.kind}`, async ({ page }) => {
+    const calls: string[] = [];
+    await mockStages(page, async (route) => {
+      const stage = new URL(route.request().url()).pathname.split("/").at(-1)!;
+      calls.push(stage);
+      if (stage === "runs") return route.fulfill({ json: { token: "token" } });
+      if (stage === "evidence")
+        return route.fulfill({
+          json: { evidence: ["Session verified"], model: "test" },
+        });
+      if (stage === "draft")
+        return route.fulfill({
+          json: {
+            ...draftResponse("Verified class."),
+            booking_proposed: true,
+            action_proposal: {
+              kind: action.kind,
+              releases_seat: action.releases_seat,
+              session: {
+                id: "session",
+                class_name: "Adult Ballet",
+                starts_at: "2027-02-13T16:00:00+11:00",
+                timezone: "Australia/Melbourne",
+                location_name: "Brunswick",
+              },
+            },
+          },
+        });
+      return route.fulfill({ json: approveResponse("Verified class.") });
+    });
+    await page.goto("/demo/reviews/live-noah");
+    await page
+      .getByRole("button", { name: "Generate draft", exact: true })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: action.heading }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("textbox", { name: "Response", exact: true }),
+    ).toBeDisabled();
+    expect(calls).toEqual(["runs", "evidence", "draft"]);
+    await page.getByRole("button", { name: action.button }).click();
+    await expect(
+      page.getByRole("button", { name: "Approved", exact: true }),
+    ).toBeDisabled();
+    expect(calls.at(-1)).toBe("approve");
+  });
+}
+
+test("trial placement feedback updates the same draft before approval", async ({
+  page,
+}) => {
+  await mockStages(page, async (route) => {
+    const stage = new URL(route.request().url()).pathname.split("/").at(-1);
+    if (stage === "runs") return route.fulfill({ json: { token: "token" } });
+    if (stage === "evidence")
+      return route.fulfill({
+        json: { evidence: ["Placement needs confirmation"], model: "test" },
+      });
+    if (stage === "draft")
+      return route.fulfill({
+        json: {
+          ...draftResponse("I cannot confirm yet."),
+          review_requirements: ["teacher_input"],
+          revision_guidance: "Trial placement confirmed: Adult Ballet",
+        },
+      });
+    if (stage === "revise") {
+      expect(route.request().postDataJSON()).toEqual({
+        revision: 1,
+        teacher_answers: [],
+        feedback: "Trial placement confirmed: Adult Ballet",
+      });
+      return route.fulfill({
+        json: {
+          ...draftResponse("Trial booked."),
+          revision: 2,
+          booking_proposed: true,
+          action_proposal: {
+            kind: "trial_booking",
+            session: {
+              id: "session",
+              class_name: "Adult Ballet",
+              starts_at: "2027-02-13T16:00:00+11:00",
+              timezone: "Australia/Melbourne",
+              location_name: "Brunswick",
+            },
+          },
+        },
+      });
+    }
+    return route.fulfill({
+      json: { ...approveResponse("Trial booked."), revision: 2 },
+    });
+  });
+  await page.goto("/demo/reviews/live-noah");
+  await page
+    .getByRole("button", { name: "Generate draft", exact: true })
+    .click();
+  await page
+    .getByLabel("Feedback for the draft")
+    .fill("Trial placement confirmed: Adult Ballet");
+  await expect(
+    page.getByRole("button", { name: "Approve response" }),
+  ).toBeDisabled();
+  await page.getByRole("button", { name: "Update draft" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Proposed trial booking" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Approve and book trial" }).click();
+  await expect(page.getByRole("button", { name: "Approved" })).toBeDisabled();
+});
+
+test("email walkthrough asks the visitor to approve a simulated trial", async ({
+  page,
+}) => {
+  const calls: string[] = [];
+  await mockStages(page, async (route) => {
+    const stage = new URL(route.request().url()).pathname.split("/").at(-1)!;
+    calls.push(stage);
+    if (stage === "runs")
+      return route.fulfill({ json: { token: "walkthrough-token" } });
+    if (stage === "evidence")
+      return route.fulfill({
+        json: { evidence: ["Trial verified"], model: "test" },
+      });
+    if (stage === "draft")
+      return route.fulfill({
+        json: {
+          ...draftResponse("Trial booked."),
+          booking_proposed: true,
+          action_proposal: {
+            kind: "trial_booking",
+            session: {
+              id: "session",
+              class_name: "Adult Ballet",
+              starts_at: "2027-02-13T16:00:00+11:00",
+              timezone: "Australia/Melbourne",
+              location_name: "Brunswick",
+            },
+          },
+        },
+      });
+    return route.fulfill({
+      json: {
+        ...approveResponse("Trial booked.", true),
+        booking_kind: "trial",
+      },
+    });
+  });
+  await page.goto("/demo/test-email");
+  await page
+    .getByLabel("Student email", { exact: true })
+    .fill("Please book the trial.");
+  await page.getByRole("button", { name: "Simulate email" }).click();
+  await expect.poll(() => calls.includes("evidence")).toBe(true);
+  expect(calls).not.toContain("approve");
+  await page
+    .getByRole("button", { name: "Generate draft", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Proposed trial booking" }),
+  ).toBeVisible();
+  expect(calls).not.toContain("approve");
+  await page.getByRole("button", { name: "Approve and book trial" }).click();
+  await expect(page.getByRole("status")).toContainText(
+    "Trial booked in the simulation",
+  );
+  expect(calls.at(-1)).toBe("approve");
+});
+
+test("regenerating a reviewed draft preserves the revision contract", async ({
+  page,
+}) => {
+  await mockStages(page, async (route) => {
+    const stage = new URL(route.request().url()).pathname.split("/").at(-1);
+    if (stage === "runs") return route.fulfill({ json: { token: "token" } });
+    if (stage === "evidence")
+      return route.fulfill({ json: { evidence: [], model: "test" } });
+    if (stage === "draft")
+      return route.fulfill({ json: draftResponse("Original draft") });
+    expect(route.request().postDataJSON()).toEqual({
+      revision: 1,
+      teacher_answers: [],
+      regenerate: true,
+    });
+    return route.fulfill({
+      json: { ...draftResponse("Regenerated draft"), revision: 2 },
+    });
+  });
+  await page.goto("/demo/reviews/live-noah");
+  await page
+    .getByRole("button", { name: "Generate draft", exact: true })
+    .click();
+  await page
+    .getByRole("textbox", { name: "Response", exact: true })
+    .fill("Manual edits");
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByRole("button", { name: "Regenerate response" }).click();
+  await expect(
+    page.getByRole("textbox", { name: "Response", exact: true }),
+  ).toHaveValue("Regenerated draft");
+});
+
+test("closing a walkthrough review preserves the email and permits a follow-up", async ({
+  page,
+}) => {
+  const created: Record<string, unknown>[] = [];
+  await mockStages(page, async (route) => {
+    const stage = new URL(route.request().url()).pathname.split("/").at(-1);
+    if (stage === "runs") {
+      created.push(route.request().postDataJSON());
+      return route.fulfill({ json: { token: `token-${created.length}` } });
+    }
+    if (stage === "evidence")
+      return route.fulfill({ json: { evidence: [], model: "test" } });
+    if (stage === "draft")
+      return route.fulfill({ json: draftResponse("Unsent draft") });
+    if (stage === "close")
+      return route.fulfill({ json: { status: "closed", revision: 1 } });
+    throw new Error(`Unexpected stage: ${stage}`);
+  });
+  await page.goto("/demo/test-email");
+  await page
+    .getByLabel("Student email", { exact: true })
+    .fill("A fictional enquiry.");
+  await page.getByRole("button", { name: "Simulate email" }).click();
+  await page
+    .getByRole("button", { name: "Generate draft", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Close review" }).click();
+  await expect(page.getByRole("status")).toContainText(
+    "Review closed in the simulation",
+  );
+  await expect(page.getByText("A fictional enquiry.")).toBeVisible();
+  await expect(page.getByText("Unsent draft")).toHaveCount(0);
+  await page.getByLabel("Follow-up email").fill("A follow-up enquiry.");
+  await page.getByRole("button", { name: "Add follow-up email" }).click();
+  await page.getByRole("button", { name: "Generate draft", exact: true }).click();
+  expect(created[1].previous_token).toBe("token-1");
+});
+
+test("teacher can resolve one question while leaving another for later", async ({
+  page,
+}) => {
+  const revisions: string[][] = [];
+  await mockStages(page, async (route) => {
+    const stage = new URL(route.request().url()).pathname.split("/").at(-1);
+    if (stage === "runs") return route.fulfill({ json: { token: "token" } });
+    if (stage === "evidence")
+      return route.fulfill({ json: { evidence: [], model: "test" } });
+    if (stage === "draft")
+      return route.fulfill({
+        json: {
+          ...draftResponse("Both details need review."),
+          missing_information: ["Trial fee", "Refund policy"],
+          review_requirements: ["teacher_input"],
+        },
+      });
+    revisions.push(route.request().postDataJSON().teacher_answers);
+    return route.fulfill({
+      json: {
+        ...draftResponse("Both details need review."),
+        revision: 2,
+        missing_information: ["Refund policy"],
+        review_requirements: ["teacher_input"],
+      },
+    });
+  });
+  await page.goto("/demo/reviews/live-document");
+  await page
+    .getByRole("button", { name: "Generate draft", exact: true })
+    .click();
+  await page.getByLabel("Trial fee answer").fill("The fee is $25.");
+  await page.getByRole("button", { name: "Update draft" }).click();
+  await expect(page.getByLabel("Refund policy answer")).toBeVisible();
+  await expect(page.getByLabel("Refund policy answer")).toHaveValue("");
+  await expect(page.getByLabel("Trial fee answer")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Approve response" }),
+  ).toBeDisabled();
+  expect(revisions).toEqual([["The fee is $25.", ""]]);
 });

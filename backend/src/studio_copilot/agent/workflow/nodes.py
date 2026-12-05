@@ -16,7 +16,6 @@ from studio_copilot.agent.contracts import (
     Model,
     ModelContextLimitError,
     ModelError,
-    QuestionResolution,
     Review,
     Routing,
     State,
@@ -37,11 +36,10 @@ from studio_copilot.agent.question_resolutions import (
     deferral_text,
     identify_questions,
     merge_resolutions,
-    resolution_evidence,
     resolved_question_context,
     validate_resolution_update,
 )
-from studio_copilot.agent.session_actions import ACTION_FLOWS, action_draft, trial_offer
+from studio_copilot.agent.session_actions import ACTION_FLOWS, action_draft
 from studio_copilot.agent.workflow.queries import QueryRunner, WorkspaceReads
 
 logger = logging.getLogger(__name__)
@@ -405,16 +403,11 @@ def _trial_handoff_reply(state: State) -> str | None:
 
 
 class WorkflowNodes:
-    def __init__(
-        self, store, model: Model, *, records=None, evidence_review=None, draft_override=None
-    ):
+    def __init__(self, store, model: Model, *, records=None):
         self.store, self.model = store, model
-        self.workspace = records is None
         self.queries = QueryRunner(
             records if records is not None else WorkspaceReads(store.engine), model
         )
-        self.evidence_review = evidence_review
-        self.draft_override = draft_override
 
     def load(self, state: State) -> dict:
         return {"attempt": 1, "feedback": "", "context": self.store.load_context(state["run_id"])}
@@ -440,10 +433,6 @@ class WorkflowNodes:
                 request_summary="Student enquiry needs teacher assessment.",
                 needs_clarification=True,
                 reason="The routing model was unavailable.",
-            )
-        if not self.workspace and routing.action in ACTION_FLOWS:
-            routing.action = (
-                "information_only" if routing.action == "absence_notice" else "other_action"
             )
         flow, result = select_flow(routing), routing.model_dump()
         self.store.save_routing(state["run_id"], result, flow)
@@ -567,26 +556,6 @@ class WorkflowNodes:
             return {"draft": draft.model_dump(mode="json")}
         if state.get("flow") in ACTION_FLOWS:
             return {"draft": action_draft(state)}
-        review_updates = {}
-        if self.evidence_review is not None and not state.get("question_resolutions"):
-            questions = self.evidence_review(state)
-            answers = interrupt({"stage": "evidence", "questions": questions})
-            resolutions = [QuestionResolution.model_validate(item) for item in answers]
-            if {str(item.question_id) for item in resolutions} != {
-                question["id"] for question in questions
-            }:
-                conflict("Resolve each question before generating the draft.")
-            review_updates["question_resolutions"] = [
-                item.model_dump(mode="json") for item in resolutions
-            ]
-            if resolutions:
-                review_updates["evidence"] = [
-                    *state["evidence"],
-                    resolution_evidence(review_updates["question_resolutions"]),
-                ]
-            state = {**state, **review_updates}
-        if self.draft_override is not None and (draft := self.draft_override(state)) is not None:
-            return {"draft": draft.model_dump(mode="json"), **review_updates}
         context = {
             **state["context"],
             "interpretation": state["interpretation"],
@@ -842,13 +811,9 @@ class WorkflowNodes:
                     "An unapproved follow-up promise was removed from the draft."
                 )
         result = draft.model_dump(mode="json")
-        if (
-            self.workspace
-            and not document_mode
-            and (offer := trial_offer(self.store.engine, state, draft))
-        ):
+        if not document_mode and (offer := self.queries.records.trial_offer(state, draft)):
             result.update(body=draft.body, trial_offer=offer)
-        return {"draft": result, **review_updates}
+        return {"draft": result}
 
     def persist_draft(self, state: State) -> dict:
         draft = state["draft"]

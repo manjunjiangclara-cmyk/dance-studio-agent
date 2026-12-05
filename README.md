@@ -14,7 +14,7 @@ A short email such as “I missed my class. Can I make it up next week?” can r
 - **API:** Open [interactive API documentation](http://127.0.0.1:8000/docs) after starting the app. The [email intake example](#test-an-email-through-one-api-call) shows how to submit a message.
 - **How it works:** See the [public demo guide](docs/22-public-live-demo.md), [agent walkthrough](docs/08-agent-api.md), and [architecture notes](docs/04-architecture.md).
 
-Live AI drafting requires an OpenAI API key and incurs API usage charges. The public demo uses fictional data and simulated approvals; it does not send emails or modify the owner’s records. A verified fictional trial request may be automatically approved in the Email Walkthrough; owner-workspace decisions still require teacher review.
+Live AI drafting requires an OpenAI API key and incurs API usage charges. The public demo uses fictional data and simulated approvals; it does not send emails or modify the owner’s records. Visitors review and approve fictional trial, absence and makeup proposals in the demo, just as teachers review actions in the owner workspace.
 
 ## What it does
 

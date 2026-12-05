@@ -45,9 +45,6 @@ class Model(FakeModel):
             requested_actions=[],
         )
 
-    def demo_evidence_route(self, context):
-        return "documents"
-
     def compose_document_email(self, context):
         return DocumentEmailComposition(body="Hello. " + QUOTE, review_concerns=[])
 
@@ -214,18 +211,10 @@ def test_public_document_failure_is_not_reported_as_no_answer(
         token = demo.create("document", str(uuid4()))["token"]
     else:
         token = demo.create_walkthrough(str(uuid4()), "new", QUESTION)["token"]
-    if condition == "abstained":
-        evidence = demo.execute(token, "evidence")
-        assert captured[0]["evidence"][0]["result"]["status"] == "abstained"
-        assert evidence["missing_information"]
-        assert len(writer.calls) == 1
-    else:
-        with pytest.raises(HTTPException) as failure:
-            demo.execute(token, "evidence")
-        assert failure.value.status_code == 503
-        assert "private provider diagnostic" not in failure.value.detail
-        if condition == "provider_error":
-            assert len(writer.calls) == 1
-            assert captured[0]["evidence"][0]["result"]["status"] == "failed"
-        else:
-            assert not writer.calls
+    evidence = demo.execute(token, "evidence")
+    status = "abstained" if condition == "abstained" else "failed"
+    assert captured[0]["evidence"][0]["result"]["status"] == status
+    draft = demo.execute(token, "draft")
+    assert draft["missing_information"]
+    assert "private provider diagnostic" not in str(evidence) + str(draft)
+    assert len(writer.calls) == (1 if condition in {"abstained", "provider_error"} else 0)

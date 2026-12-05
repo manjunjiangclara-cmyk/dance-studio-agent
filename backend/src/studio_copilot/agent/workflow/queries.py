@@ -20,7 +20,7 @@ from studio_copilot.agent.contracts import (
 from studio_copilot.agent.enquiry import context_evidence
 from studio_copilot.agent.makeup import gather_makeup
 from studio_copilot.agent.question_resolutions import resolution_evidence, resolved_question_context
-from studio_copilot.agent.session_actions import ACTION_FLOWS, gather_action
+from studio_copilot.agent.session_actions import ACTION_FLOWS, gather_action, trial_offer
 from studio_copilot.agent.tools import ENQUIRY_TOOLS, TOOL_TYPES, execute_tool
 
 logger = logging.getLogger(__name__)
@@ -68,6 +68,9 @@ class WorkspaceReads:
 
     def session_action(self, state):
         return gather_action(self.engine, state)
+
+    def trial_offer(self, state, draft):
+        return trial_offer(self.engine, state, draft)
 
     def documents(self, state):
         from studio_copilot.documents.online import gather
@@ -135,10 +138,7 @@ class QueryRunner:
                 "document_answers_enabled": False,
             }
 
-        if hasattr(self.records, "demo_documents"):
-            document_result = self.records.demo_documents(state, self.model)
-        else:
-            document_result = self.records.documents(state)
+        document_result = self.records.documents(state)
         if document_result is not None:
             if state.get("question_resolutions"):
                 document_result["evidence"].append(
