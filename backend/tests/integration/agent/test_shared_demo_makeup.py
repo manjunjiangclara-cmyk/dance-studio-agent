@@ -170,7 +170,8 @@ def test_owner_and_demo_share_action_checks_and_drafts(db_engine, case):
         target = next(
             row for row in data["class_sessions"] if row["starts_at"].startswith("2027-02-13T16:")
         )
-        target["capacity"] = len(target["students"])
+        target["students"] = [data["students"][0]["id"]]
+        target["capacity"] = 1
     records = FictionalRecords(data)
     context = records.context_for_message(source_id)
     if absence:

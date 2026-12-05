@@ -5,10 +5,12 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from sqlalchemy.orm import Session
 
+from studio_copilot.administration.service import AdministrationError
 from studio_copilot.agent import makeup, session_actions
 from studio_copilot.agent.contracts import (
     EnquiryInterpretation,
@@ -197,14 +199,24 @@ def test_complete_owner_and_demo_graphs_share_routing_review_and_draft(
             is None
         )
 
+    decision = Command(
+        resume={
+            "action": "approve",
+            "expected_revision": owner_state["attempt"],
+            "body": owner_state["draft"]["body"],
+        }
+    )
+    if flow == "enquiry":
+        # The scripted enquiry leaves a question for staff; neither adapter may approve it.
+        with pytest.raises(AdministrationError) as owner_error:
+            owner_graph.invoke(decision, owner_config)
+        with pytest.raises(HTTPException) as demo_error:
+            demo.execute(token, "approve", revision=demo_draft["revision"], body=demo_draft["body"])
+        assert str(owner_error.value) == demo_error.value.detail
+        return
+
     owner_graph.invoke(
-        Command(
-            resume={
-                "action": "approve",
-                "expected_revision": owner_state["attempt"],
-                "body": owner_state["draft"]["body"],
-            }
-        ),
+        decision,
         owner_config,
     )
     approved = demo.execute(
