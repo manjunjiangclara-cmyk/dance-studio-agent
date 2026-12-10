@@ -3651,6 +3651,25 @@ h3 {
   outline: 2px solid #5c776b;
   outline-offset: 2px;
 }
+.demo-revision {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  margin: 20px 0;
+}
+.demo-revision p {
+  margin: 0;
+}
+.demo-revision textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+.demo-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
 .live-draft-generate {
   margin-top: 16px;
 }
