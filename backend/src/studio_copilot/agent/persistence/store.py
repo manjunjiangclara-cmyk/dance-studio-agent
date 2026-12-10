@@ -3,9 +3,7 @@
 No model calls happen here. LangGraph checkpoint storage is managed separately.
 """
 
-from datetime import datetime
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
@@ -14,8 +12,8 @@ from studio_copilot.administration.service import conflict, require
 from studio_copilot.agent.contracts import RequestInterpretation, ReviewedMemory
 from studio_copilot.agent.proposals import (
     candidate_session_ids,
-    confirmation_body,
-    legacy_confirmation_body,
+    confirmed_booking_snapshot,
+    validate_booking_snapshot,
 )
 from studio_copilot.agent.question_resolutions import require_resolved_questions
 from studio_copilot.agent.session_actions import commit_action
@@ -63,13 +61,7 @@ def _confirmed_booking(
         return None
     group = session.regular_class
     location = require(db, Location, group.location_id, lock=True) if lock else group.location
-    return {
-        "session_id": str(session.id),
-        "class_name": group.name,
-        "starts_at": session.starts_at.astimezone(ZoneInfo(location.timezone)).isoformat(),
-        "location_name": location.name,
-        "status": "confirmed",
-    }
+    return confirmed_booking_snapshot(session, location)
 
 
 def _memory_summary(memory):
@@ -91,9 +83,8 @@ def _memory_summary(memory):
     return "\n".join(lines)
 
 
-def _save_memory(
-    db,
-    student,
+def update_memory(
+    student_context,
     conversation_id,
     source_id,
     summary,
@@ -101,19 +92,17 @@ def _save_memory(
     *,
     approved=False,
     request_source_id=None,
+    preference_is_newer=lambda source: False,
 ):
-    # Replace the JSONB object to track nested changes while preserving staff-maintained keys.
-    context = dict(student.context)
+    """Apply the common conversation-memory rules to a persistence snapshot."""
+    context = dict(student_context or {})
     memory = dict(context.get("_agent_memory", {}))
     saved_preferences = dict(memory.get("preferences", {}))
     kind = "teacher_reviewed" if approved else "student_stated"
-    response = require(db, Message, source_id) if approved else None
     for preference in preferences:
         previous_source = saved_preferences.get(preference.key, {}).get("source_message_id")
-        if response is not None and previous_source:
-            previous_message = db.get(Message, UUID(previous_source))
-            if previous_message is not None and previous_message.created_at > response.created_at:
-                continue  # Recovery of an older approval must not replace a newer preference.
+        if approved and previous_source and preference_is_newer(previous_source):
+            continue
         saved_preferences[preference.key] = {
             "value": preference.value,
             "source_message_id": str(source_id),
@@ -135,7 +124,36 @@ def _save_memory(
         memory["approved_responses"] = responses
     memory.update(preferences=saved_preferences, requests=requests)
     context["_agent_memory"] = memory
-    student.context, student.ai_summary = context, _memory_summary(memory)
+    return context, _memory_summary(memory)
+
+
+def _save_memory(
+    db,
+    student,
+    conversation_id,
+    source_id,
+    summary,
+    preferences,
+    *,
+    approved=False,
+    request_source_id=None,
+):
+    response = require(db, Message, source_id) if approved else None
+
+    def is_newer(previous_source):
+        previous_message = db.get(Message, UUID(previous_source))
+        return previous_message is not None and previous_message.created_at > response.created_at
+
+    student.context, student.ai_summary = update_memory(
+        student.context,
+        conversation_id,
+        source_id,
+        summary,
+        preferences,
+        approved=approved,
+        request_source_id=request_source_id,
+        preference_is_newer=is_newer,
+    )
     db.flush()
 
 
@@ -368,50 +386,9 @@ class WorkflowStore:
                     location = require(db, Location, target.regular_class.location_id, lock=True)
                     conversation = require(db, Conversation, run.conversation_id)
                     student = require(db, Student, conversation.student_id)
-                    local_start = target.starts_at.astimezone(ZoneInfo(location.timezone))
-                    session_details = target.regular_class.name, location.name, local_start
-                    if draft.body not in (
-                        confirmation_body(*session_details, student.display_name),
-                        legacy_confirmation_body(*session_details),
-                    ):
-                        conflict("Session details changed. Request a new draft before booking.")
-                    snapshots = [
-                        item
-                        for evidence in run.evidence
-                        if evidence.get("tool") == "search_sessions"
-                        for item in evidence.get("result", {}).get("items", [])
-                        if str(item.get("id")) == str(session_id)
-                    ]
-                    if snapshots:
-                        snapshot = snapshots[-1]
-                        for field in ("starts_at", "ends_at"):
-                            if field in snapshot and datetime.fromisoformat(
-                                snapshot[field]
-                            ) != getattr(target, field):
-                                conflict(
-                                    "The session time changed. Request a new draft before booking."
-                                )
-                        if snapshot.get("class_id") and str(target.class_id) != str(
-                            snapshot["class_id"]
-                        ):
-                            conflict(
-                                "The session class changed. Request a new draft before booking."
-                            )
-                        for field, value in (
-                            ("location_id", str(location.id)),
-                            ("location_name", location.name),
-                        ):
-                            if field in snapshot and snapshot[field] != value:
-                                conflict("The session location changed. Request a new draft first.")
-                        for field, attribute in (
-                            ("class_name", "name"),
-                            ("level", "level"),
-                            ("prerequisites", "prerequisites"),
-                        ):
-                            if field in snapshot and snapshot[field] != getattr(
-                                target.regular_class, attribute
-                            ):
-                                conflict("The class details changed. Request a new draft first.")
+                    validate_booking_snapshot(
+                        target, location, student.display_name, draft.body, run.evidence
+                    )
                 draft = require(db, Message, run.draft_message_id)
                 response = Message(
                     conversation_id=run.conversation_id,

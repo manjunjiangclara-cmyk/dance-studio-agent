@@ -12,10 +12,13 @@ import { useLiveDemo, type WalkthroughRun } from "./useLiveDemo";
 
 type CompletedTurn = {
   email: string;
-  reply: string;
+  reply?: string;
+  closed?: boolean;
   booking?: string;
   bookingKind?: "trial" | "makeup";
   bookingDetails?: string;
+  absenceReleased?: boolean;
+  absenceRecorded?: boolean;
 };
 type Session = {
   student: string;
@@ -46,11 +49,15 @@ export function EmailWalkthrough() {
   const student = examples.students.find(({ id }) => id === session.student);
   const messages = session.turns.flatMap(({ email, reply, bookingKind }) => [
     { body: email },
-    {
-      body: reply,
-      sender: "teacher" as const,
-      simulatedTrial: bookingKind === "trial",
-    },
+    ...(reply
+      ? [
+          {
+            body: reply,
+            sender: "teacher" as const,
+            simulatedTrial: bookingKind === "trial",
+          },
+        ]
+      : []),
   ]);
   const latest = session.turns.at(-1);
   const active = session.active;
@@ -136,8 +143,8 @@ export function EmailWalkthrough() {
             Start new conversation
           </button>
           <p className="muted">
-            Use fictional details only. A clear request for an available trial
-            can be booked automatically in the simulation.
+            Use fictional details only. Review and approve proposed actions to
+            see their simulated results.
           </p>
         </form>
         {messages.length > 0 && (
@@ -148,11 +155,17 @@ export function EmailWalkthrough() {
         )}
         {latest && !active && (
           <p className="notice" role="status">
-            {latest.bookingKind === "trial"
-              ? `Trial booked automatically in the simulation. ${latest.bookingDetails}.`
-              : latest.booking
-                ? `Simulated makeup booking for ${latest.booking}.`
-                : "Response approved in the simulation."}{" "}
+            {latest.closed
+              ? "Review closed in the simulation."
+              : latest.bookingKind === "trial"
+                ? `Trial booked in the simulation. ${latest.bookingDetails}.`
+                : latest.booking
+                  ? `Simulated makeup booking for ${latest.booking}.`
+                  : latest.absenceReleased
+                    ? "Booking cancellation recorded in the simulation."
+                    : latest.absenceRecorded
+                      ? "Absence notice recorded in the simulation."
+                      : "Response approved in the simulation."}{" "}
             No email was sent.
           </p>
         )}
@@ -179,10 +192,24 @@ export function EmailWalkthrough() {
                     reply: approval.body,
                     booking: approval.booking?.session.className,
                     bookingKind: approval.booking_kind,
+                    absenceRecorded: approval.action?.kind === "absence_notice",
+                    absenceReleased:
+                      approval.action?.kind === "absence_notice" &&
+                      approval.action.releases_seat,
                     bookingDetails: approval.booking
                       ? `${approval.booking.session.className}, ${approval.booking.session.date} at ${approval.booking.session.time}, ${approval.booking.session.location}`
                       : undefined,
                   },
+                ],
+              })
+            }
+            onClosed={(token) =>
+              update({
+                student: session.student,
+                previousToken: token,
+                turns: [
+                  ...session.turns,
+                  { email: active.email, closed: true },
                 ],
               })
             }
@@ -202,6 +229,7 @@ function WalkthroughReview({
   onEdit,
   onAnswers,
   onApproved,
+  onClosed,
 }: {
   input: WalkthroughRun;
   answers?: string[];
@@ -211,11 +239,11 @@ function WalkthroughReview({
   onEdit: (body: string | null) => void;
   onAnswers: NonNullable<ComponentProps<typeof DemoResponse>["onAnswers"]>;
   onApproved: NonNullable<ComponentProps<typeof DemoResponse>["onApproved"]>;
+  onClosed: NonNullable<ComponentProps<typeof DemoResponse>["onClosed"]>;
 }) {
   const live = useLiveDemo(input);
   const busy = Boolean(live.busy);
   const started = useRef(false);
-  const saved = useRef(false);
   useEffect(() => onBusy(busy), [busy, onBusy]);
   useEffect(() => {
     if (input.autoCheck && !started.current) {
@@ -223,13 +251,6 @@ function WalkthroughReview({
       void live.execute("evidence");
     }
   }, [input.autoCheck, live.execute]);
-  useEffect(() => {
-    if (live.automaticApproval && !saved.current) {
-      saved.current = true;
-      onBusy(false);
-      onApproved(live.automaticApproval, live.runToken.current);
-    }
-  }, [live.automaticApproval, live.runToken, onApproved, onBusy]);
   return (
     <DemoResponse
       live={live}
@@ -242,6 +263,10 @@ function WalkthroughReview({
       onApproved={(approval, token) => {
         onBusy(false);
         onApproved(approval, token);
+      }}
+      onClosed={(token) => {
+        onBusy(false);
+        onClosed(token);
       }}
     />
   );

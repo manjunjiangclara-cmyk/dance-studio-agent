@@ -60,10 +60,6 @@ class Routing(StrictModel):
     ] = "unclear"
 
 
-class DemoEvidenceRoute(StrictModel):
-    source: Literal["documents", "records"]
-
-
 class RequestInterpretation(StrictModel):
     """Common fields consumed by memory and review, independent of the selected flow."""
 

@@ -11,13 +11,20 @@ from studio_copilot.persistence.models import AgentRun, ClassSession, Conversati
 
 
 def session_booking_issue(db, student_id, session, now):
+    return session_booking_issue_for_records(
+        student_id, session, now, lambda: overlapping_session(db, student_id, session)
+    )
+
+
+def session_booking_issue_for_records(student_id, session, now, overlaps):
+    """Evaluate the same booking rules against a supplied records adapter."""
     if session.starts_at <= now:
         return "Only a future dated session can be booked."
     if student_id in session.students:
         return "The student is already in this session's student list."
     if len(session.students) >= session.capacity:
         return "The selected session has no remaining capacity."
-    if overlapping_session(db, student_id, session):
+    if overlaps():
         return "The student is already assigned to an overlapping session."
     return None
 

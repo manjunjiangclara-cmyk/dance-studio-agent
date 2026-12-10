@@ -1,6 +1,6 @@
 # Email workflow evaluations
 
-The 42 synthetic scenarios exercise email intake through the real FastAPI app,
+The 43 synthetic scenarios exercise email intake through the real FastAPI app,
 LangGraph workflow, read-only tools, PostgreSQL persistence/checkpoints, and teacher
 review. The runner uses the existing OpenAI adapter and configured `OPENAI_MODEL`.
 It does not access a mailbox, send email, or exercise browser UI.
