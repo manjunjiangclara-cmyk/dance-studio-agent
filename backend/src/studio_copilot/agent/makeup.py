@@ -106,9 +106,12 @@ def _explicit_absence_notice(message: Message, day: date) -> bool:
 def _next_class_notice(message):
     return bool(
         re.fullmatch(
-            r"\s*i(?:\s+(?:am going to|am gonna|will)\s+miss|"
+            r"\s*(?:(?:hi|hello)(?:\s+there)?[,!.]?\s+)?"
+            r"i(?:\s+(?:am going to|am gonna|will)\s+miss|"
             r"'m going to\s+miss|'ll\s+miss|\s+(?:cannot|can't)\s+(?:attend|make))\s+"
-            r"(?:(?:my|the)\s+)?next\s+class\s*[.!]?\s*",
+            r"(?:(?:my|the)\s+)?next\s+class\s*[.!]?"
+            r"(?:\s+(?:can|could)\s+i\s+(?:book\s+a\s+makeup|make\s+it\s+up)\s*\?)?"
+            r"(?:\s+(?:thanks|thank you)[.!]?)?\s*",
             message.body,
             re.IGNORECASE,
         )

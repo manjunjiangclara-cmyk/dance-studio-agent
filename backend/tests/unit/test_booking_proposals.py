@@ -43,6 +43,8 @@ def test_notice_recognizer_requires_an_explicit_matching_statement(text, expecte
         ("I'll miss my next class.", True),
         ("I'm going to miss next class", True),
         ("I can't attend my next class", True),
+        ("Hi, I'm going to miss the next class. Can I book a makeup? Thanks!", True),
+        ("I'll miss the next class. Can I make it up?", True),
         ("I might miss the next class", False),
         ("I am not going to miss the next class", False),
         ("I am going to miss the next class if I am ill", False),

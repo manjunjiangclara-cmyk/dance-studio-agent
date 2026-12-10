@@ -53,6 +53,11 @@ def test_next_class_notice_resolves_against_fictional_student_records():
     assert verification["verified"] is True
     assert verification["absence_session_id"] == "df96032d-5ce8-561e-948f-bda79b05887e"
     assert verification["absence_message_id"] == CASES["noah"]
+    from studio_copilot.agent.makeup import clarification_body
+
+    body = clarification_body(records.makeup(state)["evidence"])
+    assert "confirm which class you missed" not in body
+    assert "review the absence notice" not in body
 
 
 def test_demo_approval_rejects_a_changed_original_absence(monkeypatch):
