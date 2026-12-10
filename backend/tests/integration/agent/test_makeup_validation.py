@@ -368,6 +368,27 @@ def test_multiple_enrolled_sessions_on_absence_date_need_clarification(
     assert run["draft_details"]["booking_session_id"] is None
 
 
+def test_next_class_can_be_approved_with_a_later_same_day_session(
+    rig, scenario, verified_makeup, db_engine
+):
+    with Session(db_engine) as db, db.begin():
+        missed = db.get(ClassSession, scenario["session"])
+        db.get(Message, scenario["source"]).body = "I am going to miss the next class"
+        db.add(
+            ClassSession(
+                class_id=missed.class_id,
+                starts_at=missed.starts_at + timedelta(hours=3),
+                ends_at=missed.ends_at + timedelta(hours=3),
+                capacity=12,
+                students=[scenario["student"]],
+            )
+        )
+    run = start(rig, scenario)
+    assert run["draft_details"]["booking_session_id"] == str(verified_makeup)
+    response = review(rig[0], run, "approve")
+    assert response.status_code == 200
+
+
 def test_model_class_selection_cannot_resolve_ambiguous_generic_notice(
     rig, scenario, verified_makeup, db_engine, monkeypatch
 ):

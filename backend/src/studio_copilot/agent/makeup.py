@@ -1042,14 +1042,17 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
     day = _date(verified.get("absence_date"))
     reader = WorkspaceMakeupReader(db, conversation.student_id, source.id, run.policy_snapshot)
     released_seat = False
+    relative_notice_valid = False
     if verified.get("registered_notice"):
         registration = reader.registered_notice(missed, source)
         provenance_valid = bool(registration and registration[0].id == notice.id)
         released_seat = bool(provenance_valid and registration[1])
     else:
+        relative_notice_valid = bool(day) and _relative_notice_matches(
+            reader, conversation.student_id, notice, source, missed, day
+        )
         provenance_valid = bool(day) and (
-            _relative_notice_matches(reader, conversation.student_id, notice, source, missed, day)
-            or _notice_context_unambiguous(db, notice, source, day)
+            relative_notice_valid or _notice_context_unambiguous(db, notice, source, day)
         )
     if (
         day is None
@@ -1107,9 +1110,11 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
     matches = [
         session.id
         for session in nearby_sessions
-        if not verified.get("registered_notice")
+        if (relative_notice_valid and session.id == missed.id)
+        or (not relative_notice_valid and not verified.get("registered_notice"))
         or (
-            reports_absence(notice, session)
+            not relative_notice_valid
+            and reports_absence(notice, session)
             and (
                 conversation.student_id in session.students
                 or reader.registered_notice(session, source) is not None
