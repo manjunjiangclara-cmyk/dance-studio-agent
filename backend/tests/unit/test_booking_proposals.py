@@ -1,6 +1,6 @@
 """Only evidenced makeup candidates may become explicit approval side effects."""
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -8,7 +8,12 @@ import pytest
 from pydantic import ValidationError
 
 from studio_copilot.agent.contracts import Draft, Review, Routing
-from studio_copilot.agent.makeup import _explicit_absence_notice
+from studio_copilot.agent.makeup import (
+    _explicit_absence_notice,
+    _next_class_notice,
+    _next_enrolled_session,
+    _relative_notice_matches,
+)
 from studio_copilot.agent.workflow.nodes import _validate_booking_proposal, select_flow
 
 
@@ -29,6 +34,94 @@ from studio_copilot.agent.workflow.nodes import _validate_booking_proposal, sele
 )
 def test_notice_recognizer_requires_an_explicit_matching_statement(text, expected):
     assert _explicit_absence_notice(SimpleNamespace(body=text), date(2027, 2, 8)) is expected
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("I am going to miss the next class", True),
+        ("I'll miss my next class.", True),
+        ("I'm going to miss next class", True),
+        ("I can't attend my next class", True),
+        ("I might miss the next class", False),
+        ("I am not going to miss the next class", False),
+        ("I am going to miss the next class if I am ill", False),
+    ],
+)
+def test_next_class_notice_requires_an_unconditional_absence(text, expected):
+    assert _next_class_notice(SimpleNamespace(body=text)) is expected
+
+
+def test_next_class_resolution_requires_a_unique_next_enrolled_session():
+    now = datetime(2027, 2, 1, tzinfo=UTC)
+    student = uuid4()
+    class_id = uuid4()
+
+    def session(hours, enrolled=True):
+        return SimpleNamespace(
+            starts_at=now + timedelta(hours=hours),
+            class_id=class_id if enrolled else uuid4(),
+            regular_class=SimpleNamespace(location=SimpleNamespace(timezone="Australia/Melbourne")),
+        )
+
+    first, later, unrelated = session(24), session(48), session(1, False)
+
+    class Reader:
+        sessions = [later, unrelated, first]
+
+        def upcoming_sessions(self, student_id, after):
+            return [s for s in self.sessions if s.starts_at > after]
+
+        def tool(self, name, arguments):
+            assert name == "get_enrolments"
+            return {"items": [{"class_id": str(class_id)}]}
+
+    reader = Reader()
+    notice = SimpleNamespace(occurred_at=now)
+    assert _next_enrolled_session(reader, student, notice) is first
+    reader.sessions.append(session(24))
+    assert _next_enrolled_session(reader, student, notice) is None
+    reader.sessions = [unrelated]
+    assert _next_enrolled_session(reader, student, notice) is None
+
+
+def test_relative_notice_rechecks_followups_and_the_resolved_session():
+    now = datetime(2027, 2, 1, tzinfo=UTC)
+    student, class_id = uuid4(), uuid4()
+    session = SimpleNamespace(
+        id=uuid4(),
+        starts_at=now + timedelta(days=1),
+        class_id=class_id,
+        regular_class=SimpleNamespace(location=SimpleNamespace(timezone="Australia/Melbourne")),
+    )
+    notice = SimpleNamespace(
+        id=uuid4(), body="I am going to miss the next class", occurred_at=now, created_at=now
+    )
+    source = SimpleNamespace(
+        id=uuid4(), body="Thursday instead, please.", created_at=now + timedelta(minutes=1)
+    )
+
+    class Reader:
+        sessions = [session]
+        followups = [source]
+
+        def upcoming_sessions(self, student_id, after):
+            return self.sessions
+
+        def tool(self, name, arguments):
+            return {"items": [{"class_id": str(class_id)}]}
+
+        def notice_followups(self, message):
+            return self.followups
+
+    reader = Reader()
+    day = date(2027, 2, 2)
+    assert _relative_notice_matches(reader, student, notice, source, session, day)
+    source.body = "Actually, I will attend."
+    assert not _relative_notice_matches(reader, student, notice, source, session, day)
+    source.body = "Thursday instead, please."
+    reader.sessions = []
+    assert not _relative_notice_matches(reader, student, notice, source, session, day)
 
 
 def proposal(session_id):

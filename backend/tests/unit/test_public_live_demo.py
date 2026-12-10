@@ -21,7 +21,7 @@ from studio_copilot.agent.contracts import (
     Routing,
     ToolTurn,
 )
-from studio_copilot.agent.makeup import validated_candidate_ids
+from studio_copilot.agent.makeup import evidence_result, validated_candidate_ids
 from studio_copilot.api import public_demo as api
 from studio_copilot.api.app import create_app
 from studio_copilot.api.public_demo import DraftInput
@@ -31,6 +31,55 @@ from tests.integration.agent.helpers import FakeModel, turn
 
 BASE = "/api/public-demo"
 ORIGIN = "http://localhost:8010"
+
+
+def test_next_class_notice_resolves_against_fictional_student_records():
+    records = FictionalRecords()
+    records.messages[CASES["noah"]]["body"] = "I am going to miss the next class"
+    context = records.context_for_message(CASES["noah"])
+    state = {
+        "run_id": str(uuid4()),
+        "flow": "makeup",
+        "context": context,
+        "interpretation": {
+            "absence_date": None,
+            "absence_message_id": None,
+            "preferred_date": None,
+            "preferred_time": None,
+            "missing_details": [],
+        },
+    }
+    verification = evidence_result(records.makeup(state)["evidence"], "verify_makeup_request")
+    assert verification["verified"] is True
+    assert verification["absence_session_id"] == "df96032d-5ce8-561e-948f-bda79b05887e"
+    assert verification["absence_message_id"] == CASES["noah"]
+
+
+def test_demo_approval_rejects_a_changed_original_absence(monkeypatch):
+    from types import SimpleNamespace
+
+    from studio_copilot.public_demo import service
+
+    target = uuid4()
+    original = {"absence_session_id": str(uuid4()), "absence_message_id": str(uuid4())}
+    changed = {**original, "absence_session_id": str(uuid4())}
+    records = SimpleNamespace(
+        for_context=lambda context: SimpleNamespace(),
+        makeup=lambda state: {"evidence": [{"tool": "verify_makeup_request", "result": changed}]},
+    )
+    store = service.DemoStore(SimpleNamespace(records=records), {})
+    state = {
+        "draft": {"body": "Confirmed", "booking_session_id": str(target)},
+        "interpretation": {},
+        "flow": "makeup",
+        "context": {"student": {"id": str(uuid4())}},
+        "evidence": [{"tool": "verify_makeup_request", "result": original}],
+    }
+    monkeypatch.setattr(service, "require_resolved_questions", lambda run: None)
+    monkeypatch.setattr(service, "validated_candidate_ids", lambda evidence: {target})
+    with pytest.raises(HTTPException, match="absence details changed") as error:
+        store.check_approval(state, "Confirmed")
+    assert error.value.status_code == 409
 
 
 def test_public_document_example_is_a_single_clothing_question():
@@ -664,8 +713,16 @@ def test_public_token_cannot_access_owner_or_mutate_inputs(client):
     assert approval.json()["status"] == "approved_mock"
 
 
-def test_draft_stream_finishes_with_the_same_checkpointed_result_as_json(client, demo):
-    _, model = demo
+def test_draft_stream_finishes_with_the_same_checkpointed_result_as_json(client, demo, monkeypatch):
+    ledger, model = demo
+    execute = ledger.execute
+
+    def checked_execute(*args, **kwargs):
+        # Unchecked model text must never be published, even if validation replaces it.
+        assert kwargs.get("draft_preview") is None
+        return execute(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "execute", checked_execute)
     created = client.post(f"{BASE}/runs", json={"scenario": "booking", "request_id": str(uuid4())})
     headers = {"Authorization": "Bearer " + created.json()["token"]}
     stream_headers = {**headers, "Accept": "text/event-stream"}

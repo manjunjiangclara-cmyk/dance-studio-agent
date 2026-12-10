@@ -103,6 +103,42 @@ def _explicit_absence_notice(message: Message, day: date) -> bool:
     )
 
 
+def _next_class_notice(message):
+    return bool(
+        re.fullmatch(
+            r"\s*i(?:\s+(?:am going to|am gonna|will)\s+miss|"
+            r"'m going to\s+miss|'ll\s+miss|\s+(?:cannot|can't)\s+(?:attend|make))\s+"
+            r"(?:(?:my|the)\s+)?next\s+class\s*[.!]?\s*",
+            message.body,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _next_enrolled_session(reader, student_id, notice):
+    candidates = []
+    enrolments_by_day = {}
+    sessions = sorted(
+        reader.upcoming_sessions(student_id, notice.occurred_at), key=lambda item: item.starts_at
+    )
+    for session in sessions:
+        if candidates and session.starts_at > candidates[0].starts_at:
+            break
+        day = session.starts_at.astimezone(ZoneInfo(session.regular_class.location.timezone)).date()
+        if day not in enrolments_by_day:
+            enrolments_by_day[day] = reader.tool("get_enrolments", {"on_date": day.isoformat()})[
+                "items"
+            ]
+        enrolments = enrolments_by_day[day]
+        if any(e["class_id"] == str(session.class_id) for e in enrolments):
+            candidates.append(session)
+    if not candidates or (
+        len(candidates) > 1 and candidates[0].starts_at == candidates[1].starts_at
+    ):
+        return None
+    return candidates[0]
+
+
 _MAKEUP_DATE_CHANGE = re.compile(
     r"\s*(?:actually,?\s+)?(?P<weekday>monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
     r"(?:\s+(?P<date>\d{4}-\d{2}-\d{2}))?"
@@ -165,6 +201,21 @@ def _notice_matches(notice, source, day, followups):
         message.created_at <= source.created_at
         and (_makeup_date_change(message.body, day) or _explicit_absence_notice(message, day))
         for message in followups
+    )
+
+
+def _relative_notice_matches(reader, student_id, notice, source, session, day):
+    if not _next_class_notice(notice):
+        return False
+    resolved = _next_enrolled_session(reader, student_id, notice)
+    if not resolved or resolved.id != session.id:
+        return False
+    if notice.id != source.id and notice.created_at >= source.created_at:
+        return False
+    return all(
+        message.created_at <= source.created_at
+        and (_makeup_date_change(message.body, day) or _explicit_absence_notice(message, day))
+        for message in reader.notice_followups(notice)
     )
 
 
@@ -338,6 +389,13 @@ class WorkspaceMakeupReader:
 
     def notice_followups(self, notice):
         return _notice_followups(self.db, notice)
+
+    def upcoming_sessions(self, student_id, after):
+        return self.db.scalars(
+            select(ClassSession).where(
+                ClassSession.starts_at > after, ClassSession.students.any(student_id)
+            )
+        )
 
     def sessions_on(self, student_id, absence_date, *, include_released=False):
         membership = ClassSession.students.any(student_id)
@@ -525,6 +583,29 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
 
     source = reader.source(source_id)
     absence_date = _date(parsed.get("absence_date"))
+    try:
+        interpreted_notice = reader.notice(UUID(str(parsed.get("absence_message_id"))))
+    except (TypeError, ValueError):
+        interpreted_notice = None
+    relative_notice = source if _next_class_notice(source) else interpreted_notice
+    is_relative = relative_notice is not None and _next_class_notice(relative_notice)
+    relative_session = (
+        _next_enrolled_session(reader, student_id, relative_notice) if is_relative else None
+    )
+    if is_relative:
+        absence_date = (
+            relative_session.starts_at.astimezone(
+                ZoneInfo(relative_session.regular_class.location.timezone)
+            ).date()
+            if relative_session
+            else None
+        )
+        parsed = {
+            **parsed,
+            "absence_date": absence_date.isoformat() if absence_date else None,
+            "absence_class_id": str(relative_session.class_id) if relative_session else None,
+            "absence_message_id": str(relative_notice.id),
+        }
     verification = {
         "verified": False,
         "absence_session_id": None,
@@ -540,6 +621,8 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
         else []
     )
     missed, issue = match_original_session(reader, student_id, absence_date, enrolments, parsed)
+    if relative_session is not None:
+        missed, issue = relative_session, None
     registered = None
     released_seat = False
     if hasattr(reader, "registered_notice"):
@@ -584,6 +667,7 @@ def gather_makeup_records(reader, state: dict, now: datetime) -> dict:
     elif (
         missed is not None
         and registered is None
+        and not _relative_notice_matches(reader, student_id, notice, source, missed, absence_date)
         and not _notice_matches(notice, source, absence_date, reader.notice_followups(notice))
     ):
         issues.append("Staff must confirm that the selected email reports this absence.")
@@ -960,7 +1044,10 @@ def revalidate_makeup(db: Session, run, target_id: UUID) -> None:
         provenance_valid = bool(registration and registration[0].id == notice.id)
         released_seat = bool(provenance_valid and registration[1])
     else:
-        provenance_valid = _notice_context_unambiguous(db, notice, source, day) if day else False
+        provenance_valid = bool(day) and (
+            _relative_notice_matches(reader, conversation.student_id, notice, source, missed, day)
+            or _notice_context_unambiguous(db, notice, source, day)
+        )
     if (
         day is None
         or enrolment.student_id != conversation.student_id

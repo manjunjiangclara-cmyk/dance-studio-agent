@@ -166,7 +166,6 @@ def draft_result(request, stage, **kwargs):
         return demo.execute(run_token, stage, **kwargs)
 
     async def events():
-        loop = asyncio.get_running_loop()
         queue = asyncio.Queue()
         connected = True
 
@@ -180,7 +179,6 @@ def draft_result(request, stage, **kwargs):
                     demo.execute,
                     run_token,
                     stage,
-                    draft_preview=lambda body: loop.call_soon_threadsafe(publish, "preview", body),
                     **kwargs,
                 )
             except HTTPException as error:
