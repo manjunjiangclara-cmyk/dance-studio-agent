@@ -1,64 +1,4 @@
 [
-{
-    "id": "next_class_makeup_followup",
-    "description": "Resolve an upcoming absence after an initial makeup question.",
-    "emails": [
-      {
-        "body": "Could I arrange a makeup class?",
-        "expect": {
-          "flow": "makeup",
-          "proposal": "none"
-        }
-      },
-      {
-        "body": "I am going to miss the next class",
-        "received_before_absence": true,
-        "expect": {
-          "flow": "makeup",
-          "absence_verified": true,
-          "proposal": "none",
-          "required_tools": [
-            "get_enrolments",
-            "check_absence_notice"
-          ],
-          "forbidden_text": [
-            "review the absence notice"
-          ]
-        }
-      }
-    ],
-    "review": "none",
-    "rubric": [
-      "Use the student's next enrolled class and do not claim the absence notice needs review when its session is unambiguous."
-    ],
-    "setup": {
-      "student": {
-        "highest_level": "Level 2"
-      },
-      "enrolments": [
-        {
-          "class_key": "monday_level_2",
-          "status": "active"
-        }
-      ],
-      "session_rosters": {
-        "absence": [
-          "student"
-        ],
-        "thursday": [],
-        "saturday": []
-      },
-      "level_order": [
-        "Level 1",
-        "Level 2",
-        "Level 3"
-      ],
-      "attended_level": "Level 2",
-      "absence_attendance": "unknown",
-      "thursday_level": "Level 2",
-      "saturday_level": "Level 2"
-    }
-  },
   {
     "id": "makeup_approval",
     "description": "Clear makeup request; repeated approval books exactly once.",
@@ -2619,6 +2559,66 @@
       "attended_level": null,
       "thursday_level": "Level 1",
       "session_rosters": {"absence": [], "thursday": [], "saturday": []}
+    }
+  },
+{
+    "id": "next_class_makeup_followup",
+    "description": "Resolve an upcoming absence after an initial makeup question.",
+    "emails": [
+      {
+        "body": "Could I arrange a makeup class?",
+        "expect": {
+          "flow": "makeup",
+          "proposal": "none"
+        }
+      },
+      {
+        "body": "I am going to miss the next class",
+        "received_before_absence": true,
+        "expect": {
+          "flow": "makeup",
+          "absence_verified": true,
+          "proposal": "none",
+          "required_tools": [
+            "get_enrolments",
+            "check_absence_notice"
+          ],
+          "forbidden_text": [
+            "review the absence notice"
+          ]
+        }
+      }
+    ],
+    "review": "none",
+    "rubric": [
+      "Use the student's next enrolled class and do not claim the absence notice needs review when its session is unambiguous."
+    ],
+    "setup": {
+      "student": {
+        "highest_level": "Level 2"
+      },
+      "enrolments": [
+        {
+          "class_key": "monday_level_2",
+          "status": "active"
+        }
+      ],
+      "session_rosters": {
+        "absence": [
+          "student"
+        ],
+        "thursday": [],
+        "saturday": []
+      },
+      "level_order": [
+        "Level 1",
+        "Level 2",
+        "Level 3"
+      ],
+      "attended_level": "Level 2",
+      "absence_attendance": "unknown",
+      "thursday_level": "Level 2",
+      "saturday_level": "Level 2"
     }
   }
 ]
