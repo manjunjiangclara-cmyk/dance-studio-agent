@@ -393,6 +393,71 @@ def test_short_acceptance_reuses_only_an_unedited_verified_trial_offer(
     assert result.status_code == 200, result.text
 
 
+def test_acceptance_of_approved_natural_language_offer_is_verified_and_booked(
+    rig, trial_request, db_engine
+):
+    from studio_copilot.agent.session_actions import _local_start
+
+    with Session(db_engine) as db, db.begin():
+        first = db.get(Message, trial_request["source"])
+        target = db.get(ClassSession, trial_request["session"])
+        session_start = _local_start(target)
+        level = target.regular_class.level
+        location = target.regular_class.location.name
+        base = datetime.now(UTC)
+        first.created_at = base - timedelta(minutes=3)
+        offer = (
+            f"{level} is {session_start:%A} {session_start.day} {session_start:%B %Y}, "
+            f"{session_start:%H:%M} at {location}. Would you like me to book that class?"
+        )
+        reply = Message(
+            conversation_id=first.conversation_id,
+            kind="teacher_response",
+            body=offer,
+            created_at=base - timedelta(minutes=2),
+            occurred_at=first.occurred_at + timedelta(hours=1),
+        )
+        db.add(reply)
+        db.flush()
+        db.add(
+            AgentRun(
+                conversation_id=first.conversation_id,
+                source_message_id=first.id,
+                approved_response_id=reply.id,
+                status="approved",
+                policy_snapshot={},
+                draft_details={"body": offer},
+            )
+        )
+        acceptance = Message(
+            conversation_id=first.conversation_id,
+            kind="student_email",
+            body="Yes please!",
+            created_at=base - timedelta(minutes=1),
+            occurred_at=first.occurred_at + timedelta(hours=2),
+        )
+        db.add(acceptance)
+        db.flush()
+        request = {**trial_request, "source": acceptance.id}
+        day, clock = session_start.date().isoformat(), session_start.time().strftime("%H:%M")
+    configure_trial(rig[1])
+    rig[1].interpret_trial = lambda context: TrialInterpretation(
+        request_summary="Accept trial",
+        missing_details=[],
+        enduring_preferences=[],
+        class_name=level,
+        local_date=day,
+        local_time=clock,
+        location_name=location,
+        accepts_offer=True,
+        request_quote="Yes please!",
+    )
+    run = start(rig, request)
+    assert run["draft_details"]["action_proposal"]["session"]["id"] == str(trial_request["session"])
+    result = review(rig[0], run, "approve")
+    assert result.status_code == 200, result.text
+
+
 def test_prior_trial_remains_recorded_after_roster_removal(rig, trial_request, db_engine):
     configure_trial(rig[1])
     first = start(rig, trial_request)

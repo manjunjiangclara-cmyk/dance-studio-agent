@@ -1,6 +1,7 @@
 """Exercise the owner action nodes against isolated public records and ledger."""
 
 from copy import deepcopy
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -200,7 +201,10 @@ def test_fictional_offer_acceptance_uses_the_shared_consent_checks():
     )
     context = records.walkthrough_context("new", str(uuid4()), "Yes, please book it.")
     reply = _offer_text(session)
-    context["approved_replies"] = [{"kind": "teacher_response", "body": reply}]
+    earlier = datetime.fromisoformat(context["source"]["occurred_at"]) - timedelta(seconds=1)
+    context["approved_replies"] = [
+        {"kind": "teacher_response", "body": reply, "occurred_at": earlier.isoformat()}
+    ]
     context["previous_trial_offer"] = {"body": reply, "session": _details(session)}
     reader = FictionalMakeupReader(records, context)
     source = reader.source(context["source"]["id"])
@@ -214,6 +218,191 @@ def test_fictional_offer_acceptance_uses_the_shared_consent_checks():
     context["approved_replies"][-1]["body"] = "Edited: " + reply
     assert (
         _trial_candidate(reader, source, parsed, lambda src: records.previous_offer(context, src))
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "reply,expected",
+    [
+        (
+            "There isn’t a Level 1 class listed next week (15–21 February). "
+            "The next listed class is Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+            True,
+        ),
+        (
+            "Level 1 is Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+            True,
+        ),
+        (
+            "Level 1 or Level 2 is Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Level 1 is not Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Level 1 is Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class? The offer is withdrawn.",
+            False,
+        ),
+        (
+            "Level 1 is Saturday 13 February, 4–5 pm at Merri Ballet · Carlton. "
+            "Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Level 1 is suitable. The tap class meets Saturday 13 February at 4 pm "
+            "in Brunswick. Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Level 1 is fully booked. Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Level 1 is fully booked. Level 1 is Saturday 13 February, 4–5 pm "
+            "at Merri Ballet · Brunswick. Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Tap Level 1 is Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Level 1 is fully booked on Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Level 1 is cancelled on Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Level 1 is sold out on Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+            False,
+        ),
+        (
+            "Level 1 is Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick; it is sold out. "
+            "Would you like me to book that class?",
+            False,
+        ),
+    ],
+)
+def test_unstructured_approved_offer_requires_a_unique_matching_session(reply, expected):
+    from studio_copilot.agent.session_actions import _trial_candidate
+    from studio_copilot.public_demo.records import FictionalMakeupReader
+
+    records = FictionalRecords()
+    context = records.walkthrough_context("new", str(uuid4()), "Yes please!")
+    earlier = datetime.fromisoformat(context["source"]["occurred_at"]) - timedelta(seconds=1)
+    context["approved_replies"] = [
+        {"kind": "teacher_response", "body": reply, "occurred_at": earlier.isoformat()}
+    ]
+    reader = FictionalMakeupReader(records, context)
+    source = reader.source(context["source"]["id"])
+    parsed = {
+        "request_quote": "Yes please!",
+        "accepts_offer": True,
+        "class_name": "Level 1",
+        "local_date": "2027-02-13",
+        "local_time": "16:00",
+        "location_name": "Merri Ballet · Brunswick",
+    }
+    candidate = _trial_candidate(
+        reader, source, parsed, lambda _: None, lambda _: records.previous_reply(context)
+    )
+    assert bool(candidate) is expected
+    if candidate:
+        assert candidate.regular_class.level == "Level 1"
+        parsed["class_name"] = candidate.regular_class.name
+        assert (
+            _trial_candidate(
+                reader, source, parsed, lambda _: None, lambda _: records.previous_reply(context)
+            ).id
+            == candidate.id
+        )
+
+
+def test_public_offer_cannot_skip_intervening_student_message():
+    records = FictionalRecords()
+    context = records.walkthrough_context("new", str(uuid4()), "Yes please!")
+    current = datetime.fromisoformat(context["source"]["occurred_at"])
+    context["_demo_raw_messages"] = [
+        {
+            "id": str(uuid4()),
+            "kind": "teacher_response",
+            "body": "Old offer",
+            "occurred_at": (current - timedelta(minutes=2)).isoformat(),
+        },
+        {
+            "id": str(uuid4()),
+            "kind": "student_email",
+            "body": "Do not book that class.",
+            "occurred_at": (current - timedelta(minutes=1)).isoformat(),
+        },
+        context["source"],
+    ]
+    context["previous_trial_offer"] = {"body": "Old offer", "session": {}}
+    assert records.previous_reply(context) is None
+    assert records.previous_offer(context, None) is None
+
+
+def test_inferred_class_name_cannot_disambiguate_a_level_only_offer():
+    from studio_copilot.agent.session_actions import _trial_candidate
+    from studio_copilot.public_demo.records import FictionalMakeupReader
+
+    records = FictionalRecords()
+    context = records.walkthrough_context("new", str(uuid4()), "Yes please!")
+    earlier = datetime.fromisoformat(context["source"]["occurred_at"]) - timedelta(seconds=1)
+    context["approved_replies"] = [
+        {
+            "kind": "teacher_response",
+            "occurred_at": earlier.isoformat(),
+            "body": "Level 1 is Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+        }
+    ]
+    reader = FictionalMakeupReader(records, context)
+    source = reader.source(context["source"]["id"])
+    target = next(
+        records.session(row["id"])
+        for row in records.session_rows.values()
+        if row["starts_at"].startswith("2027-02-13T16:")
+    )
+    duplicate = deepcopy(target)
+    duplicate.id = uuid4()
+    duplicate.regular_class.name = "Youth Ballet · Level 1 · Saturday"
+    original_tool, original_session = reader.tool, reader.session
+
+    def tool(name, arguments):
+        result = original_tool(name, arguments)
+        result["items"].append({"id": str(duplicate.id)})
+        return result
+
+    reader.tool = tool
+    reader.session = lambda key: duplicate if key == duplicate.id else original_session(key)
+    parsed = {
+        "request_quote": "Yes please!",
+        "accepts_offer": True,
+        "class_name": target.regular_class.name,
+        "local_date": "2027-02-13",
+        "local_time": "16:00",
+        "location_name": "Merri Ballet · Brunswick",
+    }
+    assert (
+        _trial_candidate(
+            reader, source, parsed, lambda _: None, lambda _: records.previous_reply(context)
+        )
         is None
     )
 

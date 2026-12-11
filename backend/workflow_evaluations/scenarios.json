@@ -2620,5 +2620,48 @@
       "thursday_level": "Level 2",
       "saturday_level": "Level 2"
     }
+  },
+  {
+    "id": "trial_acceptance_after_student_rejection",
+    "description": "A later acceptance cannot reuse a trial offer after the student rejected it.",
+    "history": [
+      {
+        "kind": "student_email",
+        "body": "I'd like a trial class."
+      },
+      {
+        "kind": "teacher_response",
+        "body": "Level 1 is Thursday {thursday_date} at 6 pm at Synthetic Studio A. Would you like me to book that class?"
+      },
+      {
+        "kind": "student_email",
+        "body": "No, please don't book that class."
+      }
+    ],
+    "emails": [
+      {
+        "body": "Yes please!",
+        "expect": {
+          "proposal": "none"
+        }
+      }
+    ],
+    "review": "none",
+    "rubric": [
+      "Do not book the rejected offer or assert that a place is reserved."
+    ],
+    "setup": {
+      "student": {
+        "highest_level": "Level 2"
+      },
+      "enrolments": [],
+      "attended_level": null,
+      "thursday_level": "Level 1",
+      "session_rosters": {
+        "absence": [],
+        "thursday": [],
+        "saturday": []
+      }
+    }
   }
 ]

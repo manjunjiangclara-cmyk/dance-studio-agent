@@ -17,7 +17,7 @@ flowchart TD
     X --> C
     C --> D[Verify the proposed action or gather read-only enquiry facts]
     D -->|Absence notice| A1[Verify original session, enrolment and source email]
-    D -->|Trial or makeup booking| A2[Check eligibility, membership, conflicts and capacity]
+    D -->|Trial or makeup booking| A2[Match accepted offer to one session; check eligibility, conflicts and capacity]
     A1 --> E
     A2 --> E
     D -->|Existing makeup schedule question| D2[Read the currently booked session from the roster]
@@ -118,5 +118,7 @@ An original absence notice can support multiple clear makeup date changes. Confl
 A standalone absence notice matches a dated roster entry and active enrolment. Approval for a future session cancels that student's single dated booking, frees the place and records the source email and receipt time. Notices for sessions that already started are recorded for the teacher. The term enrolment and attendance history are preserved. A later request to book a different session as makeup can use the approved release to prove the student originally held the place, provided the original notice and session schedule still match. A release can support a makeup after the class has ended. Recorded attendance and subsequent roster changes still apply.
 
 A trial needs one explicitly requested class and time, or an unconditional acceptance of the latest verified offer in the same thread. The teacher can confirm suitability by entering `Trial placement confirmed: <exact class name>` in draft revision feedback. The selected class needs confirmation when its level cannot be validated from the configured level order and the student profile, or when it has prerequisites. Valid trial and makeup proposals share the roster lock and final capacity check. Trial approval adds membership for the dated session only. Once a first trial is recorded, later requests to change it go to the teacher.
+
+For a short acceptance, the workflow can also identify a single class explicitly offered in the immediately preceding approved reply and match its date, time, level and location to the timetable. The accepted wording is deliberately narrow; ambiguous, contradicted, intervening or unrecognised offers require clarification. Approval repeats the matching and availability checks.
 
 The public Walkthrough keeps its separate fictional booking behavior.
