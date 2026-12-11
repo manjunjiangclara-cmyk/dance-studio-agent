@@ -357,6 +357,56 @@ def test_public_offer_cannot_skip_intervening_student_message():
     assert records.previous_offer(context, None) is None
 
 
+def test_inferred_class_name_cannot_disambiguate_a_level_only_offer():
+    from studio_copilot.agent.session_actions import _trial_candidate
+    from studio_copilot.public_demo.records import FictionalMakeupReader
+
+    records = FictionalRecords()
+    context = records.walkthrough_context("new", str(uuid4()), "Yes please!")
+    earlier = datetime.fromisoformat(context["source"]["occurred_at"]) - timedelta(seconds=1)
+    context["approved_replies"] = [
+        {
+            "kind": "teacher_response",
+            "occurred_at": earlier.isoformat(),
+            "body": "Level 1 is Saturday 13 February, 4–5 pm at Merri Ballet · Brunswick. "
+            "Would you like me to book that class?",
+        }
+    ]
+    reader = FictionalMakeupReader(records, context)
+    source = reader.source(context["source"]["id"])
+    target = next(
+        records.session(row["id"])
+        for row in records.session_rows.values()
+        if row["starts_at"].startswith("2027-02-13T16:")
+    )
+    duplicate = deepcopy(target)
+    duplicate.id = uuid4()
+    duplicate.regular_class.name = "Youth Ballet · Level 1 · Saturday"
+    original_tool, original_session = reader.tool, reader.session
+
+    def tool(name, arguments):
+        result = original_tool(name, arguments)
+        result["items"].append({"id": str(duplicate.id)})
+        return result
+
+    reader.tool = tool
+    reader.session = lambda key: duplicate if key == duplicate.id else original_session(key)
+    parsed = {
+        "request_quote": "Yes please!",
+        "accepts_offer": True,
+        "class_name": target.regular_class.name,
+        "local_date": "2027-02-13",
+        "local_time": "16:00",
+        "location_name": "Merri Ballet · Brunswick",
+    }
+    assert (
+        _trial_candidate(
+            reader, source, parsed, lambda _: None, lambda _: records.previous_reply(context)
+        )
+        is None
+    )
+
+
 def test_notice_tool_scopes_evidence_and_matches_owner_policy_semantics():
     from studio_copilot.public_demo.records import FictionalMakeupReader
 

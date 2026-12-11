@@ -317,8 +317,6 @@ def _accepted_reply_candidate(reader, source, parsed, reply):
         session = reader.session(UUID(item["id"]))
         if (
             _local_start(session).time() == clock
-            and _fold(name)
-            in {_fold(session.regular_class.level), _fold(session.regular_class.name)}
             and _fold(location)
             in {
                 _fold(session.regular_class.location.name),
@@ -335,7 +333,12 @@ def _accepted_reply_candidate(reader, source, parsed, reply):
             )
         ):
             matches.append(session)
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    session = matches[0]
+    if _fold(name) not in {_fold(session.regular_class.level), _fold(session.regular_class.name)}:
+        return None
+    return session
 
 
 def _trial_candidate(reader, source, parsed, previous_offer=None, previous_reply=None):
