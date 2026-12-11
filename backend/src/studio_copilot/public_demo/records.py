@@ -325,6 +325,7 @@ class FictionalRecords:
                 for a in context.get("simulated_actions", [])
             ),
             previous_offer=lambda source: records.previous_offer(context, source),
+            previous_reply=lambda source: records.previous_reply(context),
         )
 
     def booking_issue(self, reader, session, now):
@@ -345,12 +346,8 @@ class FictionalRecords:
 
     def previous_offer(self, context, source):
         offer = context.get("previous_trial_offer")
-        replies = [
-            item
-            for item in context.get("_demo_raw_messages", context.get("approved_replies", []))
-            if item.get("kind") == "teacher_response"
-        ]
-        if not offer or not replies or offer.get("body") != replies[-1].get("body"):
+        reply = self.previous_reply(context)
+        if not offer or not reply or offer.get("body") != reply.body:
             return None
         try:
             session = self.session(offer["session"]["id"])
@@ -359,6 +356,28 @@ class FictionalRecords:
         if _details(session) != offer["session"] or _offer_text(session) not in offer["body"]:
             return None
         return session
+
+    def previous_reply(self, context):
+        messages = context.get("_demo_raw_messages")
+        if messages is None:
+            messages = [*context.get("history", []), *context.get("approved_replies", [])]
+        source = context["source"]
+        source_time = datetime.fromisoformat(source["occurred_at"])
+        preceding = [
+            item
+            for item in messages
+            if item.get("kind") in {"student_email", "teacher_response"}
+            and item.get("id") != source.get("id")
+            and datetime.fromisoformat(item["occurred_at"]) < source_time
+        ]
+        if not preceding:
+            return None
+        reply = max(preceding, key=lambda item: datetime.fromisoformat(item["occurred_at"]))
+        if reply.get("kind") != "teacher_response":
+            return None
+        return SimpleNamespace(
+            body=reply["body"], occurred_at=datetime.fromisoformat(reply["occurred_at"])
+        )
 
     @contextmanager
     def tools(self, context):

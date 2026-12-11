@@ -141,7 +141,7 @@ def _named_in_request(session, text, reference_at):
     return dated and _time_was_stated(text, start) and class_stated
 
 
-def _previous_offer(db, source):
+def _previous_reply(db, source):
     reply = db.scalar(
         select(Message)
         .where(
@@ -166,6 +166,14 @@ def _previous_offer(db, source):
         .limit(1)
     )
     if earlier_student is not None:
+        return None
+    run = db.scalar(select(AgentRun).where(AgentRun.approved_response_id == reply.id))
+    return reply if run else None
+
+
+def _previous_offer(db, source):
+    reply = _previous_reply(db, source)
+    if reply is None:
         return None
     run = db.scalar(select(AgentRun).where(AgentRun.approved_response_id == reply.id))
     offer = run.draft_details.get("trial_offer") if run else None
@@ -232,7 +240,105 @@ def _prior_trial(db, student_id):
     )
 
 
-def _trial_candidate(reader, source, parsed, previous_offer=None):
+def _accepted_reply_candidate(reader, source, parsed, reply):
+    """Resolve a single explicit offer in an approved reply against the timetable."""
+    if not reply:
+        return None
+    body = reply.body.strip()
+    parts = [part.strip() for part in re.split(r"(?<=[.!?])\s+", body) if part.strip()]
+    if len(parts) < 2 or not re.fullmatch(
+        r"Would you like me to book (?:that|this) class\?", parts[-1], re.I
+    ):
+        return None
+    offered = parts[-2].rstrip(".")
+    if ";" in offered:
+        return None
+    if re.search(
+        r"\b(?:not|isn't|isn’t|no|if|unless|maybe|or|instead|cancelled|canceled|full|"
+        r"fully booked|unavailable)\b",
+        offered,
+        re.I,
+    ):
+        return None
+    levels = set(re.findall(r"\blevel\s*(\d+)\b", body, re.I))
+    name = parsed.get("class_name") or ""
+    parsed_levels = set(re.findall(r"\blevel\s*(\d+)\b", name, re.I))
+    if len(levels) != 1 or parsed_levels != levels:
+        return None
+    level = next(iter(levels))
+    date_start = rf"(?:on\s+)?(?:{WEEKDAYS}|\d{{1,2}}\b|\d{{4}}-)"
+    if re.match(
+        rf"level\s*{re.escape(level)}(?: class)? (?:is|meets|runs)\s+{date_start}",
+        offered,
+        re.I,
+    ):
+        if any(re.search(rf"\blevel\s*{re.escape(level)}\b", part, re.I) for part in parts[:-2]):
+            return None
+    else:
+        # Only resolve this specific reference to the immediately preceding
+        # no-class-next-week statement; never attach an unrelated earlier level.
+        if (
+            len(parts) < 3
+            or not re.fullmatch(rf"the next listed class is\s+{date_start}.+", offered, re.I)
+            or not re.fullmatch(
+                rf"there (?:isn't|isn’t|is not) a level\s*{re.escape(level)} class listed "
+                r"next week(?:\s*\([^()]+\))?\.",
+                parts[-3],
+                re.I,
+            )
+        ):
+            return None
+    day, clock = _date(parsed.get("local_date")), _local_time(parsed.get("local_time"))
+    location = parsed.get("location_name")
+    if not day or not clock or not location:
+        return None
+    # An abbreviated range such as 4–5 pm states the start as well as the end.
+    offered = re.sub(
+        r"\b(\d{1,2})(?::([0-5]\d))?\s*[–-]\s*\d{1,2}(?::[0-5]\d)?\s*([ap])\.?m\.?\b",
+        lambda m: f"{m[1]}{':' + m[2] if m[2] else ''} {m[3]}m",
+        offered,
+        flags=re.I,
+    )
+    clause = f"Level {level} {offered}"
+    result = reader.tool(
+        "search_sessions",
+        {
+            "from_date": day.isoformat(),
+            "to_date": day.isoformat(),
+            "weekday": None,
+            "level": None,
+            "location_id": None,
+        },
+    )
+    if result.get("next_cursor") or result.get("error"):
+        return None
+    matches = []
+    for item in result.get("items", []):
+        session = reader.session(UUID(item["id"]))
+        if (
+            _local_start(session).time() == clock
+            and _fold(name)
+            in {_fold(session.regular_class.level), _fold(session.regular_class.name)}
+            and _fold(location)
+            in {
+                _fold(session.regular_class.location.name),
+                _fold(session.regular_class.location.name.split(" · ")[-1]),
+            }
+            and _named_in_request(session, clause, reply.occurred_at)
+            and _venue_matches(session, clause, name)
+            and any(
+                _fold(offered).endswith(f" {_fold(label)}")
+                for label in (
+                    session.regular_class.location.name,
+                    session.regular_class.location.name.split(" · ")[-1],
+                )
+            )
+        ):
+            matches.append(session)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _trial_candidate(reader, source, parsed, previous_offer=None, previous_reply=None):
     text = latest_text(source.body)
     quote = parsed.get("request_quote")
     if not quote or quote.casefold() not in text.casefold() or CONDITIONAL.search(text):
@@ -240,11 +346,23 @@ def _trial_candidate(reader, source, parsed, previous_offer=None):
     if parsed.get("accepts_offer"):
         if not ACCEPT.fullmatch(text):
             return None
-        return (
+        verified = (
             previous_offer(source)
             if previous_offer is not None
             else _previous_offer(reader.db, source)
         )
+        if verified:
+            return verified
+        if not all(
+            parsed.get(key) for key in ("class_name", "local_date", "local_time", "location_name")
+        ):
+            return None
+        reply = (
+            previous_reply(source)
+            if previous_reply is not None
+            else _previous_reply(reader.db, source)
+        )
+        return _accepted_reply_candidate(reader, source, parsed, reply)
     clause = _booking_clause(text, quote)
     if clause is None:
         return None
@@ -339,6 +457,7 @@ def gather_action_from_reader(
     student,
     absence_recorded,
     previous_offer=None,
+    previous_reply=None,
 ):
     """Apply the same action checks to a record reader and its persistence adapter."""
     context = state["context"]
@@ -349,7 +468,7 @@ def gather_action_from_reader(
     if flow == "absence_notice":
         session, issue = _absence(reader, source, parsed)
     else:
-        session = _trial_candidate(reader, source, parsed, previous_offer)
+        session = _trial_candidate(reader, source, parsed, previous_offer, previous_reply)
         issue = "Ask the student to confirm one trial class, date and start time."
         if session:
             issue = booking_issue(session, now)
