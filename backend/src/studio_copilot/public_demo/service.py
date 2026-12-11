@@ -1008,6 +1008,18 @@ class DemoStore:
         refreshed = self.demo.records.makeup(state)
         if UUID(proposal) not in validated_candidate_ids(refreshed["evidence"]):
             raise HTTPException(409, "The fictional session is no longer eligible.")
+        verified = evidence_result(state["evidence"], "verify_makeup_request")
+        current = evidence_result(refreshed["evidence"], "verify_makeup_request")
+        if any(
+            verified.get(key) != current.get(key)
+            for key in (
+                "absence_session_id",
+                "absence_message_id",
+                "missed_session",
+                "notice_digest",
+            )
+        ):
+            raise HTTPException(409, "The absence details changed. Regenerate the draft.")
         target = self.demo.records.for_context(state["context"]).session(proposal)
         validate_booking_snapshot(
             target,
