@@ -427,6 +427,15 @@ class FictionalMakeupReader:
             and message.created_at >= notice.created_at
         ]
 
+    def upcoming_sessions(self, student_id, after):
+        return [
+            session
+            for row in self.records.session_rows.values()
+            if (session := self.session(UUID(row["id"])))
+            and student_id in session.students
+            and session.starts_at > after
+        ]
+
     def sessions_on(self, student_id, absence_date, *, include_released=False):
         return [
             session
