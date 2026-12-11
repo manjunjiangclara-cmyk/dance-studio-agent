@@ -288,42 +288,44 @@ export function DemoResponse({
               </button>
             </div>
           )}
-          {!live.closed && (
-            <button
-              className="button primary"
-              disabled={
-                !body.trim() ||
-                approved ||
-                live.closed ||
-                live.missingInformation.length > 0 ||
-                Boolean(feedback.trim()) ||
-                revisionPending ||
-                Boolean(live.busy)
-              }
-              onClick={() => void approve()}
-            >
-              {approved
-                ? "Approved"
-                : live.actionProposal?.kind === "absence_notice"
-                  ? live.actionProposal.releases_seat
-                    ? "Approve and cancel booking"
-                    : "Approve and record absence"
-                  : live.actionProposal?.kind === "trial_booking"
-                    ? "Approve and book trial"
-                    : separateEvidence
-                      ? "Simulate approval"
-                      : "Approve response"}
-            </button>
-          )}
-          {!approved && !live.closed && (
-            <button
-              className="text-button danger"
-              disabled={Boolean(live.busy) || revisionPending}
-              onClick={() => void closeReview()}
-            >
-              Close review
-            </button>
-          )}
+          <div className="demo-review-actions">
+            {!live.closed && (
+              <button
+                className="button primary"
+                disabled={
+                  !body.trim() ||
+                  approved ||
+                  live.closed ||
+                  live.missingInformation.length > 0 ||
+                  Boolean(feedback.trim()) ||
+                  revisionPending ||
+                  Boolean(live.busy)
+                }
+                onClick={() => void approve()}
+              >
+                {approved
+                  ? "Approved"
+                  : live.actionProposal?.kind === "absence_notice"
+                    ? live.actionProposal.releases_seat
+                      ? "Approve and cancel booking"
+                      : "Approve and record absence"
+                    : live.actionProposal?.kind === "trial_booking"
+                      ? "Approve and book trial"
+                      : separateEvidence
+                        ? "Simulate approval"
+                        : "Approve response"}
+              </button>
+            )}
+            {!approved && !live.closed && (
+              <button
+                className="text-button danger"
+                disabled={Boolean(live.busy) || revisionPending}
+                onClick={() => void closeReview()}
+              >
+                Close review
+              </button>
+            )}
+          </div>
           {live.closed && (
             <p className="muted" role="status">
               Review closed. No response or action was saved.
