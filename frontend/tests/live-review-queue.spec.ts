@@ -1,3 +1,4 @@
+import { expectReviewGutters } from "./review-layout";
 import { test, expect, type Page, type Route } from "@playwright/test";
 import { DEMO_DEFER } from "../src/DemoQuestionAnswers";
 import examples from "../src/data/examples.v1.json" with { type: "json" };
@@ -306,11 +307,9 @@ test("visitors generate and review a temporary live response", async ({
   await expect(
     page.getByRole("heading", { name: "Makeup for Monday 8 February" }),
   ).toBeVisible();
-  await expect(page.getByText(/From alex@example.test/)).toBeVisible();
-  await expect(page.getByText("alex@example.test", { exact: true })).toHaveCSS(
-    "font-family",
-    /monospace/,
-  );
+  await expect(
+    page.locator(".review-request .review-email-address"),
+  ).toContainText("alex@example.test");
   await expect(page.locator(".page-heading .intent-badge")).toHaveText(
     "Makeup",
   );
@@ -324,6 +323,24 @@ test("visitors generate and review a temporary live response", async ({
     .getByRole("list", { name: "Student email conversation" })
     .getByRole("listitem");
   await expect(messages).toHaveCount(2);
+  const originalSize = page.viewportSize()!;
+  for (const width of [1280, 1100, 390]) {
+    await page.setViewportSize({ width, height: 850 });
+    await expectReviewGutters(page);
+    const edges = await page
+      .locator(
+        ".review-subject, .live-conversation-bubble, #live-review-response",
+      )
+      .evaluateAll((nodes) =>
+        nodes.map((node) => {
+          const { left, right } = node.getBoundingClientRect();
+          return [left, right];
+        }),
+      );
+    expect(edges).toHaveLength(4);
+    for (const box of edges) expect(box).toEqual(edges[0]);
+  }
+  await page.setViewportSize(originalSize);
   for (const message of await messages.all()) {
     await expect(message.locator(".live-conversation-bubble")).not.toHaveCSS(
       "font-family",
@@ -1041,7 +1058,9 @@ test("closing a walkthrough review preserves the email and permits a follow-up",
   await expect(page.getByText("Unsent draft")).toHaveCount(0);
   await page.getByLabel("Follow-up email").fill("A follow-up enquiry.");
   await page.getByRole("button", { name: "Add follow-up email" }).click();
-  await page.getByRole("button", { name: "Generate draft", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Generate draft", exact: true })
+    .click();
   expect(created[1].previous_token).toBe("token-1");
 });
 

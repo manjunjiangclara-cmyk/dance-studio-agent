@@ -1,7 +1,7 @@
 .booking-proposal {
-  border: 1px solid #c7d8c3;
+  border: 1px solid var(--line);
   border-radius: 12px;
-  background: #f2f6ef;
+  background: var(--rose);
   padding: 22px;
   margin: 24px 0;
 }
@@ -23,7 +23,7 @@
   display: inline-flex;
   gap: 6px;
   align-items: center;
-  background: #e7f0e3;
+  background: var(--rose);
   border-radius: 20px;
   padding: 5px 10px;
   font-size: 0.8rem;
@@ -69,7 +69,7 @@
 .booking-proposal-note p {
   margin: 6px 0 0;
   font-size: 0.9rem;
-  color: #475569;
+  color: var(--muted);
 }
 .booking-proposal-confirmed {
   border-color: #b2d1bf;

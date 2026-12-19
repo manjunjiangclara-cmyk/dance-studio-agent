@@ -1,3 +1,4 @@
+import { expectReviewGutters } from "./review-layout";
 import { test, expect, type Page } from "@playwright/test";
 import examples from "../src/data/examples.v1.json" with { type: "json" };
 import schema from "../src/data/schema.v1.json" with { type: "json" };
@@ -45,34 +46,29 @@ test("breadcrumb follows the current page and links back from details", async ({
   await expect(page.getByText("Public walkthrough")).toHaveCount(0);
 });
 
-test("homepage previews and links to both fictional enquiries", async ({
+test("homepage previews a recorded draft and opens live enquiries", async ({
   page,
 }) => {
   await page.goto("/demo");
-  await expect(
-    page.getByRole("heading", { name: "From enquiry to response" }),
-  ).toBeVisible();
-  await expect(
-    page.getByText("AI-assisted draft", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    page.getByText("You make the decision", { exact: true }),
-  ).toBeVisible();
-  await expect(page.locator(".ai-workflow-steps li strong")).toHaveText([
-    "Student enquiry",
-    "AI-assisted draft",
-    "Teacher review",
-  ]);
-  await expect(page.getByText("Live enquiries", { exact: true })).toHaveCount(
-    0,
-  );
-  await expect(page.getByText("Student profiles", { exact: true })).toHaveCount(
-    0,
+  const inbox = page.getByRole("complementary", { name: "Enquiries" });
+  await expect(inbox.locator(".mail-row")).toHaveCount(4);
+  await expect(inbox.locator('[aria-current="true"]')).toContainText(
+    "Alex Morgan",
   );
   await expect(
-    page.getByText("FICTIONAL EXAMPLES", { exact: true }),
+    page.getByText("Predefined draft · No email sent"),
   ).toBeVisible();
-  await expect(page.getByText("Explore example")).toHaveCount(2);
+  await expect(
+    page.getByRole("link", { name: "Try live review" }),
+  ).toHaveAttribute("href", "/demo/reviews/live-booking");
+  await expect(
+    page.getByRole("heading", { name: "Proposed class" }),
+  ).toBeVisible();
+  const search = inbox.getByRole("searchbox");
+  await search.fill("Jules");
+  await expect(inbox.locator(".mail-row")).toHaveCount(1);
+  await expect(inbox.getByRole("link", { name: /Jules Park/ })).toBeVisible();
+  await search.fill("");
   await expect(page.getByText("Example snapshot · 11 Feb 2027")).toBeVisible();
   await expect(
     page.getByRole("link", { name: "View timetable" }),
@@ -105,7 +101,7 @@ test("public examples work without touching the workspace API", async ({
   await page.goto("/");
   await expect(
     page.getByRole("heading", {
-      name: "AI support for every enquiry.",
+      name: "Makeup for Monday 8 February",
     }),
   ).toBeVisible();
   await expect(
@@ -118,7 +114,7 @@ test("public examples work without touching the workspace API", async ({
     page.getByRole("navigation", { name: "Engineering resources" }),
   ).toHaveCount(0);
   await expect(
-    page.getByRole("heading", { name: "Choose an enquiry" }),
+    page.getByRole("heading", { name: "Enquiries", exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("link", { name: "View queue", exact: true }),
@@ -484,12 +480,14 @@ async function mockWorkspace(
   options: {
     conflict?: boolean;
     approval?: boolean;
+    replyOnly?: boolean;
     failIntake?: boolean;
     threadContext?: boolean;
     classAction?: NonNullable<Run["draft_details"]["action_proposal"]>;
   } = {},
 ) {
   let current: Run = structuredClone(run);
+  if (options.replyOnly) current.draft_details.booking_session_id = null;
   if (options.classAction) {
     current.draft_details.booking_session_id = null;
     current.draft_details.action_proposal = options.classAction;
@@ -582,6 +580,17 @@ async function mockWorkspace(
           as_of: examples.as_of,
         },
       });
+    if (path === "/agent-runs" && url.searchParams.get("limit") === "12") {
+      const summary = {
+        ...run,
+        student_name: alex.display_name,
+        student_email: alex.email,
+        request_summary: "Makeup request",
+      };
+      return route.fulfill({
+        json: { items: [summary], total: 1, limit: 12, offset: 0 },
+      });
+    }
     const items = path.endsWith("/messages")
       ? messages
       : path === "/classes"
@@ -672,10 +681,14 @@ test("owner overview retains studio metrics", async ({ page }) => {
   ).toBeVisible();
 });
 
-test("owner opens an earlier original from the draft's email context", async ({ page }) => {
+test("owner opens an earlier original from the draft's email context", async ({
+  page,
+}) => {
   await mockWorkspace(page, { threadContext: true });
   await page.goto(`/workspace/reviews/${run.id}`);
-  await page.getByText("Email context used for this draft", { exact: true }).click();
+  await page
+    .getByText("Email context used for this draft", { exact: true })
+    .click();
   const reference = page.getByRole("link", {
     name: /Reviewed response · delivery unconfirmed.*Earlier original/,
   });
@@ -687,7 +700,22 @@ test("owner opens an earlier original from the draft's email context", async ({ 
   );
 });
 
-test("owner approval submits edited text and the reviewed revision", async ({
+test("ordinary replies can still be edited and approved", async ({ page }) => {
+  const mock = await mockWorkspace(page, { approval: true, replyOnly: true });
+  await page.goto(`/workspace/reviews/${run.id}`);
+  await page.getByLabel("Final response").fill("Please confirm the date.");
+  await page.getByRole("button", { name: "Approve and save response" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Saved response", exact: true }),
+  ).toBeVisible();
+  expect(mock.getBody()).toEqual({
+    action: "approve",
+    expected_revision: run.revision,
+    body: "Please confirm the date.",
+  });
+});
+
+test("booking approval requires verified wording and the reviewed revision", async ({
   page,
 }) => {
   const mock = await mockWorkspace(page, { approval: true });
@@ -698,14 +726,24 @@ test("owner approval submits edited text and the reviewed revision", async ({
   await page
     .getByLabel("Final response", { exact: true })
     .fill("Teacher reviewed this response.");
-  await page.getByRole("button", { name: "Approve and book class" }).click();
+  const approve = page.getByRole("button", { name: "Approve and book class" });
+  await expect(approve).toBeDisabled();
+  await expect(
+    page.getByText(/Restore the original booking text/),
+  ).toBeVisible();
+  expect(mock.getBody()).toBeUndefined();
+  await page.getByLabel("Final response").fill(run.draft_details.body);
+  await approve.click();
   await expect(
     page.getByText("Class booked and response saved. No email has been sent."),
   ).toBeVisible();
+  await expect(
+    page.locator('.inbox .mail-row[aria-current="true"]'),
+  ).toContainText("Approved");
   expect(mock.getBody()).toEqual({
     action: "approve",
     expected_revision: 2,
-    body: "Teacher reviewed this response.",
+    body: run.draft_details.body,
   });
   await expect(
     page.getByRole("heading", { name: "Saved response", exact: true }),
@@ -753,13 +791,13 @@ test("updating a draft asks before replacing direct wording edits", async ({
 test("a stale review preserves edits and requires an explicit reload", async ({
   page,
 }) => {
-  await mockWorkspace(page, { conflict: true });
+  await mockWorkspace(page, { conflict: true, replyOnly: true });
   await page.goto(`/workspace/reviews/${run.id}`);
   await page
     .getByLabel("Final response", { exact: true })
     .fill("My unsaved response");
   await expect(page.locator(".review-main")).toContainText("No email is sent");
-  await page.getByRole("button", { name: "Approve and book class" }).click();
+  await page.getByRole("button", { name: "Approve and save response" }).click();
   await expect(page.getByRole("alert")).toContainText("no longer awaiting");
   await expect(page.getByLabel("Final response", { exact: true })).toHaveValue(
     "My unsaved response",
@@ -853,6 +891,38 @@ test("review screen guides the reading order and opens supporting context", asyn
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
+});
+
+test("review aligns message and draft with one booking proposal", async ({
+  page,
+}) => {
+  await mockWorkspace(page);
+  await page.goto(`/workspace/reviews/${run.id}`);
+  const proposal = page.locator(".booking-proposal");
+  for (const width of [1280, 1100, 390, 1280]) {
+    await page.setViewportSize({ width, height: 850 });
+    await expect(proposal).toHaveCount(1);
+    await expectReviewGutters(page);
+    await expect(
+      page.locator(
+        width > 1050
+          ? ".inspector .booking-proposal"
+          : ".review-main .booking-proposal",
+      ),
+    ).toBeVisible();
+    const boxes = await page
+      .locator(
+        ".review-subject,.review-request article,.response-title,#final-response,.review-actions",
+      )
+      .evaluateAll((nodes) =>
+        nodes.map((el) => {
+          const { left, right } = el.getBoundingClientRect();
+          return [Math.round(left), Math.round(right)];
+        }),
+      );
+    expect(boxes).toHaveLength(5);
+    for (const box of boxes) expect(box).toEqual(boxes[0]);
+  }
 });
 
 test("owner review controls fit a narrow screen in response order", async ({

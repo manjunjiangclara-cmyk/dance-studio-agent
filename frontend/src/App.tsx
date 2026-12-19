@@ -1,4 +1,10 @@
 import {
+  Inbox,
+  RecordCard,
+  ReviewDesk,
+  useReviewInspector,
+} from "./ReviewDesk";
+import {
   createContext,
   useCallback,
   useContext,
@@ -18,7 +24,6 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import {
-  ArrowDown,
   ArrowRight,
   ArrowUpRight,
   BookOpen,
@@ -29,9 +34,7 @@ import {
   CircleHelp,
   ClipboardCheck,
   Database,
-  FileText,
   FlaskConical,
-  GitBranch,
   LayoutDashboard,
   LockKeyhole,
   LogOut,
@@ -41,7 +44,6 @@ import {
   Search,
   Send,
   ShieldCheck,
-  Sparkles,
   Users,
   X,
 } from "lucide-react";
@@ -53,7 +55,7 @@ import { EmailWalkthrough } from "./EmailWalkthrough";
 import {
   LiveReviewQueue,
   LiveReviewDetail,
-  LiveReviewCases,
+  DemoOverview,
 } from "./LiveReviewQueue";
 import { DocumentsPage } from "./DocumentsPage";
 import {
@@ -367,6 +369,7 @@ export default function App() {
   const parts = location.pathname.split("/").filter(Boolean);
   const page = parts[1] || "overview",
     id = parts[2];
+  const ownerReview = workspace && page === "reviews" && !!id;
   const navigation = [
     ["overview", "Overview", LayoutDashboard],
     ["reviews", "Review queue", ClipboardCheck],
@@ -415,15 +418,7 @@ export default function App() {
           className={`sidebar ${mobileOpen ? "open" : ""}`}
         >
           <Link className="brand" to={base}>
-            <span className="brand-mark" aria-hidden="true">
-              S
-            </span>
-            <span>
-              studio<span className="brand-light">copilot</span>
-              <small>
-                <Sparkles size={10} aria-hidden="true" /> AI FOR YOUR STUDIO
-              </small>
-            </span>
+            Studio Copilot
           </Link>
           <button
             ref={closeButton}
@@ -483,6 +478,9 @@ export default function App() {
             >
               <Menu />
             </button>
+            <Link className="mobile-brand" to={base}>
+              Studio Copilot
+            </Link>
             <nav className="breadcrumb" aria-label="Breadcrumb">
               {detailLabel ? (
                 <>
@@ -497,7 +495,11 @@ export default function App() {
             <div className="topbar-actions">
               <span className={`mode-badge ${workspace ? "owner-badge" : ""}`}>
                 <span />
-                {workspace ? "Owner workspace" : "Example data"}
+                {ownerReview && identity.authenticated
+                  ? identity.user?.email
+                  : workspace
+                    ? "Owner workspace"
+                    : "Example data"}
               </span>
               {workspace && identity.authenticated ? (
                 <button className="text-button" onClick={logout}>
@@ -546,7 +548,7 @@ export default function App() {
               </div>
             ) : (
               <>
-                {workspace && (
+                {workspace && !ownerReview && (
                   <div className="workspace-note">
                     <ShieldCheck size={15} />
                     Signed in as {identity.user?.email}. Workspace records are
@@ -621,7 +623,7 @@ export default function App() {
             )}
           </main>
           <footer className="page-footer">
-            <span>Thoughtful assistance. Human decisions.</span>
+            <span>Studio Copilot</span>
             <span>
               {workspace
                 ? "Owner review workspace"
@@ -659,73 +661,9 @@ function Overview() {
       .sort((a, b) => a.starts_at.localeCompare(b.starts_at))
       .slice(0, 2);
     return (
-      <>
-        <PageHeader
-          eyebrow="PUBLIC DEMO · FICTIONAL DATA"
-          title="AI support for every enquiry."
-        >
-          From a student’s email to a draft ready for your review.
-        </PageHeader>
-        <section className="ai-workflow" aria-labelledby="ai-workflow-title">
-          <div className="ai-workflow-heading">
-            <span className="ai-workflow-sparkle">
-              <Sparkles size={19} aria-hidden="true" />
-            </span>
-            <div>
-              <span className="eyebrow">YOUR AI COPILOT</span>
-              <h2 id="ai-workflow-title">From enquiry to response</h2>
-            </div>
-          </div>
-          <ol className="ai-workflow-steps">
-            <li>
-              <span className="ai-step-icon">
-                <Mail size={18} aria-hidden="true" />
-              </span>
-              <div>
-                <strong>Student enquiry</strong>
-                <span>Read the conversation</span>
-              </div>
-            </li>
-            <li className="ai-step-highlight">
-              <span className="ai-step-icon">
-                <Sparkles size={18} aria-hidden="true" />
-              </span>
-              <div>
-                <strong>AI-assisted draft</strong>
-                <span>Uses example studio context</span>
-              </div>
-            </li>
-            <li>
-              <span className="ai-step-icon">
-                <ClipboardCheck size={18} aria-hidden="true" />
-              </span>
-              <div>
-                <strong>Teacher review</strong>
-                <span>You make the decision</span>
-              </div>
-            </li>
-          </ol>
-        </section>
-        <div className="overview-dashboard">
-          <section
-            className="panel overview-enquiries"
-            aria-labelledby="overview-enquiries-title"
-          >
-            <div className="section-heading">
-              <div>
-                <div className="eyebrow">FICTIONAL EXAMPLES</div>
-                <h2 id="overview-enquiries-title">Choose an enquiry</h2>
-              </div>
-              <Link className="inline-link" to={`${base}/reviews`}>
-                View queue <ArrowRight size={16} />
-              </Link>
-            </div>
-            <LiveReviewCases dashboard />
-          </section>
-          <aside
-            className="overview-dashboard-side"
-            aria-label="Studio overview"
-          >
+      <DemoOverview
+        schedule={
+          <>
             <section
               className="panel dashboard-timetable"
               aria-labelledby="dashboard-timetable-title"
@@ -776,120 +714,68 @@ function Overview() {
                 <ArrowUpRight size={16} />
               </Link>
             </section>
-          </aside>
-        </div>
-        <div className="example-footnote">
-          <CircleHelp size={16} />
-          <p>
-            Fictional examples. Generate a response to review; no email is sent.
-          </p>
-        </div>
-      </>
+          </>
+        }
+      />
     );
   }
   return (
     <>
-      <PageHeader eyebrow="AT A GLANCE" title="Your studio, in view.">
-        Review enquiries with the conversation and studio context beside you.
-      </PageHeader>
-      <section className="hero panel">
-        <div className="hero-copy">
-          <div className="eyebrow">
-            <span className="availability-dot" />
-            READY FOR HUMAN REVIEW
-          </div>
-          <h2>Every email has a story behind it.</h2>
-          <p>
-            The copilot connects the conversation, student history, and class
-            timetable to prepare a draft for a teacher to review.
-          </p>
+      <PageHeader
+        eyebrow="Owner workspace"
+        title="Studio overview"
+        action={
           <Link className="button primary" to={`${base}/reviews`}>
             Open review queue <ArrowRight size={17} />
           </Link>
-          <span className="hero-caption">
-            Approval books a proposed session and saves the response.
-          </span>
+        }
+      >
+        Approval books a proposed session and saves the response.
+      </PageHeader>
+      <div className="owner-overview">
+        <div>
+          <div className="metric-grid">
+            <Metric
+              value={value?.pending.total}
+              label="Awaiting review"
+              note="Drafts ready for your attention"
+              icon={<Mail size={20} />}
+            />
+            <Metric
+              value={value?.students.total}
+              label="Student profiles"
+              note="History and source-linked context"
+              icon={<Users size={20} />}
+            />
+          </div>
+          <ErrorBox error={error} retry={refresh} />
+          <section className="panel">
+            <div className="section-heading">
+              <div>
+                <div className="eyebrow">Review queue</div>
+                <h2>Recent enquiries</h2>
+              </div>
+              <Link className="inline-link" to={`${base}/reviews`}>
+                View all <ArrowRight size={16} />
+              </Link>
+            </div>
+            {loading && !value ? (
+              <Loading />
+            ) : (
+              value && <RunRows runs={value.runs.items} showEmailFallback />
+            )}
+          </section>
         </div>
-        <div
-          className="hero-visual"
-          aria-label="An email becomes a contextual draft for teacher review"
-        >
-          <div className="orbit orbit-one" />
-          <div className="orbit orbit-two" />
-          <div className="floating-note note-email">
-            <span className="visual-icon">
-              <Mail size={18} />
-            </span>
-            <div>
-              <small>INCOMING EMAIL</small>
-              <strong>
-                “Actually, Saturday
-                <br />
-                would be better.”
-              </strong>
-            </div>
-            <span className="note-counter">01</span>
-          </div>
-          <div className="visual-connector">
-            <ArrowDown size={23} />
-          </div>
-          <div className="floating-note note-context">
-            <span className="visual-icon">
-              <GitBranch size={18} />
-            </span>
-            <div>
-              <small>CONTEXT CONNECTED</small>
-              <strong>History. Memory. Timetable.</strong>
-            </div>
-            <Check size={17} />
-          </div>
-          <div className="floating-note note-draft">
-            <span className="visual-icon">
-              <FileText size={18} />
-            </span>
-            <div>
-              <small>A DRAFT, WITH REASONS</small>
-              <strong>Ready for a human perspective.</strong>
-            </div>
-            <span className="draft-dot" />
-          </div>
-          <div className="visual-footnote">
-            <Sparkles size={13} />
-            Assist the judgement. Keep the human.
-          </div>
-        </div>
-      </section>
-      <div className="metric-grid">
-        <Metric
-          value={value?.pending.total}
-          label="Awaiting review"
-          note="Drafts ready for your attention"
-          icon={<Mail size={20} />}
-        />
-        <Metric
-          value={value?.students.total}
-          label="Student profiles"
-          note="History and source-linked context"
-          icon={<Users size={20} />}
-        />
+        <aside className="owner-resources">
+          <div className="studio-photo" />
+          <section className="panel record-card">
+            <h2>Studio resources</h2>
+            <Link to={`${base}/students`}>Student records</Link>
+            <Link to={`${base}/timetable`}>Timetable</Link>
+            <Link to={`${base}/knowledge/documents`}>Studio documents</Link>
+          </section>
+        </aside>
       </div>
-      <ErrorBox error={error} retry={refresh} />
-      <section className="panel">
-        <div className="section-heading">
-          <div>
-            <div className="eyebrow">THE CONVERSATION CONTINUES</div>
-            <h2>Recent enquiries</h2>
-          </div>
-          <Link className="inline-link" to={`${base}/reviews`}>
-            View all <ArrowRight size={16} />
-          </Link>
-        </div>
-        {loading && !value ? (
-          <Loading />
-        ) : (
-          value && <RunRows runs={value.runs.items} showEmailFallback />
-        )}
-      </section>
     </>
   );
 }
@@ -984,8 +870,8 @@ function ReviewQueue() {
   return (
     <>
       <PageHeader
-        eyebrow="EMAILS → CONTEXT → DRAFTS"
-        title="The review queue."
+        eyebrow={workspace ? "Owner workspace" : "Recorded examples"}
+        title="Review queue"
         action={
           <button className="button secondary" onClick={refresh}>
             <RefreshCw size={16} />
@@ -993,7 +879,7 @@ function ReviewQueue() {
           </button>
         }
       >
-        Open an enquiry to see the story, evidence, and response together.
+        Open an enquiry to review the correspondence, evidence and draft.
       </PageHeader>
       <div className="panel">
         <div className="filters">
@@ -1079,8 +965,41 @@ function ConversationMessage({
     </article>
   );
 }
+function RecentInbox({ id, status }: { id: string; status: RunStatus }) {
+  const { workspace, base } = useSite();
+  const queue = workspace ? `${base}/reviews` : `${base}/reviews?mode=recorded`;
+  const { value, error, refresh } = useLoad(
+    () => get<Page<RunSummary>>(workspace, "/agent-runs", { limit: 12 }),
+    [workspace],
+  );
+  if (!value)
+    return (
+      <aside className="inbox">
+        <Link className="back-link" to={queue}>
+          View queue
+        </Link>
+        {error ? <ErrorBox error={error} retry={refresh} /> : <Loading />}
+      </aside>
+    );
+  return (
+    <Inbox
+      title="Recent enquiries"
+      queue={queue}
+      selected={`${base}/reviews/${id}`}
+      items={value.items.map((run) => ({
+        to: `${base}/reviews/${run.id}`,
+        name: run.student_name,
+        date: dateLabel(run.created_at),
+        subject: statusLabel[run.id === id ? status : run.status],
+        preview: run.request_summary || run.student_email,
+      }))}
+    />
+  );
+}
+
 function ReviewDetail({ id }: { id: string }) {
   const { workspace, base, identity } = useSite();
+  const showInspector = useReviewInspector();
   const [draft, setDraft] = useState(""),
     [feedback, setFeedback] = useState("");
   const [dirty, setDirty] = useState(false),
@@ -1288,8 +1207,12 @@ function ReviewDetail({ id }: { id: string }) {
     ...(threadContext?.source_message_ids ?? []),
     ...(threadContext?.summary_source_message_ids ?? []),
   ]);
-  const summarySourceIds = new Set(threadContext?.summary_source_message_ids ?? []);
-  const recoveredSourceIds = new Set(threadContext?.recovered_message_ids ?? []);
+  const summarySourceIds = new Set(
+    threadContext?.summary_source_message_ids ?? [],
+  );
+  const recoveredSourceIds = new Set(
+    threadContext?.recovered_message_ids ?? [],
+  );
   const contextMessages = messages.filter((row) => draftSourceIds.has(row.id));
   const historyCount = messages.filter(
     (row) => row.id !== run.source_message_id,
@@ -1395,6 +1318,7 @@ function ReviewDetail({ id }: { id: string }) {
   });
   const draftEditsPending =
     canReview && draft !== (run.draft_details.body || "");
+  const editedBooking = !!proposal && draftEditsPending;
   function requestRevision(kind: "revise" | "regenerate") {
     if (draftEditsPending) {
       setRevisionKind(kind);
@@ -1415,18 +1339,64 @@ function ReviewDetail({ id }: { id: string }) {
             ? `Answer ${missingDecisions.length} teacher ${missingDecisions.length === 1 ? "question" : "questions"}, then update the draft.`
             : !draft.trim()
               ? "Write a final response before approving."
-              : proposal && !bookingSession
-                ? "The proposed session is unavailable. Request a revision."
-                : undefined;
-  return (
+              : editedBooking
+                ? "Restore the original booking text or regenerate the response before approving."
+                : proposal && !bookingSession
+                  ? "The proposed session is unavailable. Request a revision."
+                  : undefined;
+  const bookingDetails = (
     <>
-      <PageHeader
-        eyebrow={workspace ? "OWNER REVIEW" : "AN EXAMPLE ENQUIRY"}
-        title={value.conversation.subject || "Conversation review"}
-        action={<Status status={run.status} />}
-      >
-        {summary(run)}
-      </PageHeader>
+      {classAction && actionSession && (
+        <BookingProposal
+          kind={classAction.kind}
+          releasesSeat={classAction.releases_seat}
+          booked={Boolean(run.approved_response_id)}
+          className={actionSession.class_name}
+          startsAt={actionSession.starts_at}
+          timezone={actionSession.timezone}
+          location={actionSession.location_name}
+          sessionUrl={`${base}/timetable?session=${actionSession.id}`}
+        />
+      )}
+      {(proposal || booked) && (
+        <BookingProposal
+          booked={Boolean(booked)}
+          className={bookingClass?.name || "Session unavailable"}
+          startsAt={bookingSession?.starts_at}
+          timezone={bookingLocation?.timezone}
+          location={bookingLocation?.name}
+          sessionUrl={
+            bookingSession
+              ? `${base}/timetable?session=${bookingSession.id}`
+              : undefined
+          }
+        />
+      )}
+    </>
+  );
+  return (
+    <ReviewDesk
+      inbox={<RecentInbox id={id} status={run.status} />}
+      context={
+        <>
+          {showInspector && bookingDetails}
+          <RecordCard student={student} base={base} />
+          <section className="panel record-card">
+            <h2>Studio resources</h2>
+            <Link className="inline-link" to={`${base}/timetable`}>
+              Timetable <ArrowRight size={15} />
+            </Link>
+            <Link className="inline-link" to={`${base}/knowledge/documents`}>
+              Studio documents <ArrowRight size={15} />
+            </Link>
+          </section>
+        </>
+      }
+    >
+      <header className="review-subject">
+        <h1>{value.conversation.subject || "Conversation review"}</h1>
+        <Status status={run.status} />
+      </header>
       {blocker.state === "blocked" && (
         <div className="dialog-overlay">
           <div
@@ -1499,7 +1469,7 @@ function ReviewDetail({ id }: { id: string }) {
       <ErrorBox error={actionError} />
       {actionError instanceof ApiError && actionError.status === 409 && (
         <div className="notice">
-          This review changed elsewhere. Your text is preserved.{" "}
+          The action could not be completed. Your text is preserved.{" "}
           <button
             className="text-button"
             onClick={() => {
@@ -1541,21 +1511,24 @@ function ReviewDetail({ id }: { id: string }) {
       )}
       <div className="review-flow">
         <section className="panel conversation-panel review-request">
-          <div className="section-heading compact">
-            <div>
-              <div className="eyebrow">STUDENT REQUEST</div>
-              <h2>What the student asked</h2>
-            </div>
-            <Mail size={17} />
-          </div>
+          <h2 className="sr-only">What the student asked</h2>
           {sourceMessage ? (
             <article
               id={`message-${sourceMessage.id}`}
               className={`message message-${sourceMessage.kind} source-message`}
             >
               <div className="message-meta">
-                <strong>{student.display_name}</strong>
-                <span className="review-email-address">{student.email}</span>
+                <span className="avatar" aria-hidden="true">
+                  {student.display_name
+                    .split(/\s+/)
+                    .slice(0, 2)
+                    .map((part) => part[0])
+                    .join("")}
+                </span>
+                <div>
+                  <strong>{student.display_name}</strong>
+                  <span className="review-email-address">{student.email}</span>
+                </div>
                 <small>{timeLabel(sourceMessage.occurred_at)}</small>
               </div>
               <p>{sourceMessage.body}</p>
@@ -1568,16 +1541,11 @@ function ReviewDetail({ id }: { id: string }) {
           )}
         </section>
         <section className="panel review-main" id="review-response">
-          <div className="section-heading compact">
-            <div>
-              <div className="eyebrow">
-                {approved
-                  ? "SAVED RESPONSE"
-                  : `CURRENT RESPONSE · REVISION ${run.revision}`}
-              </div>
-              <h2>{approved ? "Saved response" : "Current response"}</h2>
-            </div>
-            <FileText size={18} />
+          <div className="section-heading response-title">
+            <h2>{approved ? "Saved response" : "Current response"}</h2>
+            {!approved && (
+              <span className="eyebrow">REVISION {run.revision}</span>
+            )}
           </div>
           {canReview && (
             <ReviewRequirementBadges requirements={run.review_requirements} />
@@ -1606,7 +1574,9 @@ function ReviewDetail({ id }: { id: string }) {
             </>
           ) : canReview ? (
             <div className="editor-label">
-              <label htmlFor="final-response">Final response</label>
+              <label className="sr-only" htmlFor="final-response">
+                Final response
+              </label>
               <textarea
                 id="final-response"
                 aria-label="Final response"
@@ -1617,55 +1587,33 @@ function ReviewDetail({ id }: { id: string }) {
                   setDirty(true);
                 }}
                 disabled={busy || !!classAction}
-                rows={13}
+                rows={5}
               />
-              <small>
-                {classAction
-                  ? "This confirmation is tied to the verified session."
-                  : draftEditsPending
-                    ? "Your wording edits are saved when you approve. Updating the draft will ask before replacing them."
-                    : "Edit the wording here, or ask the copilot to change it below."}
-              </small>
-              <button
-                className="button secondary"
-                disabled={busy || pendingInvalid}
-                onClick={() => requestRevision("regenerate")}
-              >
-                <RefreshCw size={14} />
-                Regenerate response
-              </button>
+              <div className="draft-tools">
+                <small>
+                  {classAction
+                    ? "This confirmation is tied to the verified session."
+                    : proposal
+                      ? "Use the change prompt to revise a booking confirmation."
+                      : draftEditsPending
+                        ? "Your wording edits are saved when you approve. Updating the draft will ask before replacing them."
+                        : "Edit the reply directly or request a change below."}
+                </small>
+                <button
+                  className="text-button"
+                  disabled={busy || pendingInvalid}
+                  onClick={() => requestRevision("regenerate")}
+                >
+                  <RefreshCw size={14} />
+                  Regenerate response
+                </button>
+              </div>
             </div>
           ) : (
             <div className="saved-response prose">
               {run.draft_details.body ||
                 "No draft was produced. The run can be inspected and recovered by the owner."}
             </div>
-          )}
-          {classAction && actionSession && (
-            <BookingProposal
-              kind={classAction.kind}
-              releasesSeat={classAction.releases_seat}
-              booked={Boolean(run.approved_response_id)}
-              className={actionSession.class_name}
-              startsAt={actionSession.starts_at}
-              timezone={actionSession.timezone}
-              location={actionSession.location_name}
-              sessionUrl={`${base}/timetable?session=${actionSession.id}`}
-            />
-          )}
-          {(proposal || booked) && (
-            <BookingProposal
-              booked={Boolean(booked)}
-              className={bookingClass?.name || "Session unavailable"}
-              startsAt={bookingSession?.starts_at}
-              timezone={bookingLocation?.timezone}
-              location={bookingLocation?.name}
-              sessionUrl={
-                bookingSession
-                  ? `${base}/timetable?session=${bookingSession.id}`
-                  : undefined
-              }
-            />
           )}
           {!!run.draft_details.answers?.length && (
             <EnquiryPanel
@@ -1684,9 +1632,8 @@ function ReviewDetail({ id }: { id: string }) {
           )}
           {canReview && (
             <div className="review-revision" id="review-revision">
-              <h3>Change this response</h3>
               <label>
-                What should the copilot change?
+                <span className="sr-only">What should the copilot change?</span>
                 <textarea
                   aria-label="Change prompt"
                   value={feedback}
@@ -1695,8 +1642,8 @@ function ReviewDetail({ id }: { id: string }) {
                     setFeedback(event.target.value);
                     setDirty(true);
                   }}
-                  placeholder="For example, make the answer shorter or explain the next class."
-                  rows={3}
+                  placeholder="Request a change, e.g. shorten the reply"
+                  rows={1}
                   disabled={busy}
                 />
               </label>
@@ -1712,12 +1659,9 @@ function ReviewDetail({ id }: { id: string }) {
                 <RefreshCw size={14} />
                 Update draft
               </button>
-              <p className="muted footnote">
-                The updated response replaces the draft above. You can repeat
-                this as often as needed before approval.
-              </p>
             </div>
           )}
+          {!showInspector && bookingDetails}
           {canReview && (
             <div className="review-actions">
               <button
@@ -1725,6 +1669,7 @@ function ReviewDetail({ id }: { id: string }) {
                 disabled={
                   busy ||
                   !draft.trim() ||
+                  editedBooking ||
                   (!!proposal && !bookingSession) ||
                   missingDecisions.length > 0 ||
                   pendingChoices ||
@@ -1752,7 +1697,7 @@ function ReviewDetail({ id }: { id: string }) {
                     : "Records the absence notice and saves your response together."
                   : classAction?.kind === "trial_booking" || proposal
                     ? "Books the proposed session and saves your response together. No email is sent."
-                    : "Saves your response. No booking is proposed and no email is sent."}
+                    : "Saves your response without a booking. No email is sent."}
               </p>
               {approvalBlockedReason && (
                 <p className="approval-guidance" role="status">
@@ -1859,7 +1804,8 @@ function ReviewDetail({ id }: { id: string }) {
                     : row.kind === "teacher_response"
                       ? "Reviewed response · delivery unconfirmed"
                       : "Student email"}
-                  {" · "}{timeLabel(row.occurred_at)}
+                  {" · "}
+                  {timeLabel(row.occurred_at)}
                   {summarySourceIds.has(row.id)
                     ? " · Excerpt"
                     : recoveredSourceIds.has(row.id)
@@ -1939,6 +1885,7 @@ function ReviewDetail({ id }: { id: string }) {
         )}
         <details className="panel review-support">
           <summary>Student, classification and supporting evidence</summary>
+          <p className="request-summary">{summary(run)}</p>
           <div className="support-content">
             <ClassificationPanel
               interpretation={run.interpretation}
@@ -2026,10 +1973,7 @@ function ReviewDetail({ id }: { id: string }) {
         </details>
       </div>
       <details className="panel developer-panel">
-        <summary>
-          <GitBranch size={17} />
-          Developer details · run state and policy
-        </summary>
+        <summary>Developer details · run state and policy</summary>
         <div className="developer-grid">
           <div>
             <h3>Run identity</h3>
@@ -2054,7 +1998,7 @@ function ReviewDetail({ id }: { id: string }) {
           </div>
         </div>
       </details>
-    </>
+    </ReviewDesk>
   );
 }
 
@@ -2069,8 +2013,8 @@ function Students() {
   );
   return (
     <>
-      <PageHeader eyebrow="PEOPLE, WITH CONTEXT" title="Student stories.">
-        Profiles connect official enrolments with the conversations around them.
+      <PageHeader eyebrow="Students" title="Student directory">
+        Find enrolments, confirmed sessions and conversation history.
       </PageHeader>
       <div className="panel filters timetable-filters student-filters">
         <div className="timetable-filter-title">
@@ -2575,10 +2519,7 @@ function Timetable() {
   );
   return (
     <>
-      <PageHeader
-        eyebrow="CLASSES IN THEIR PLACE"
-        title="The studio timetable."
-      >
+      <PageHeader eyebrow="Classes and sessions" title="Timetable">
         Explore regular classes and dated sessions. Rosters show enrolment, not
         makeup availability.
       </PageHeader>
@@ -2885,7 +2826,7 @@ function DatabaseBrowser() {
   return (
     <>
       <PageHeader
-        eyebrow="THE DATA BEHIND THE DRAFT"
+        eyebrow="Studio records"
         title="Database"
         action={
           <button className="button secondary" onClick={catalog.refresh}>
@@ -3145,12 +3086,8 @@ function TestEmail() {
   return (
     <>
       <PageHeader
-        eyebrow="THE EMAIL ENTRANCE"
-        title={
-          workspace
-            ? "Start with an email."
-            : "See how an email becomes a draft."
-        }
+        eyebrow="Owner workspace"
+        title={workspace ? "Test email" : "See how an email becomes a draft."}
       >
         {workspace
           ? "Submit a fictional message to the running agent and inspect its response."
