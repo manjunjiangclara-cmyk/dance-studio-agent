@@ -1888,7 +1888,16 @@ function ReviewDetail({ id }: { id: string }) {
             )}
           </details>
         )}
-        <details className="panel review-support">
+        <details
+          className="panel review-support"
+          onToggle={({ currentTarget }) => {
+            if (currentTarget.open) {
+              currentTarget
+                .querySelector(".classification-overview")
+                ?.scrollIntoView({ block: "nearest" });
+            }
+          }}
+        >
           <summary>Student, classification and supporting evidence</summary>
           <p className="request-summary">{summary(run)}</p>
           <div className="support-content">

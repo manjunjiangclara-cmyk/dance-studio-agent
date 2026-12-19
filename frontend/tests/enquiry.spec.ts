@@ -65,7 +65,24 @@ async function mockOwner(
       }
       return route.fulfill({ json: run });
     }
-    if (resource === "agent-runs") return route.fulfill({ json: run });
+    if (resource === "agent-runs") {
+      if (id) return route.fulfill({ json: run });
+      const conversation = examples.conversations.find(
+        (item) => item.id === run.conversation_id,
+      )!;
+      const student = examples.students.find(
+        (item) => item.id === conversation.student_id,
+      )!;
+      const summary = {
+        ...run,
+        student_name: student.display_name,
+        student_email: student.email,
+        request_summary: conversation.subject,
+      };
+      return route.fulfill({
+        json: { items: [summary], total: 1, limit: 12, offset: 0 },
+      });
+    }
     if (resource === "conversations" && child === "messages") {
       const messages = examples.messages.filter(
         (message) => message.conversation_id === id,

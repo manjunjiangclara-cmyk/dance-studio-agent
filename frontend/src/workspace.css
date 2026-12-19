@@ -953,6 +953,11 @@
 .reading .developer-panel[open] {
   padding-bottom: 16px;
 }
+.reading .classification-panel h2 {
+  font-size: 23px;
+  font-weight: 650;
+  margin-bottom: 16px;
+}
 .reading .request-summary {
   margin: 4px 0 0;
   color: var(--muted);
