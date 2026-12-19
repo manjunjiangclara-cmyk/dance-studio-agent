@@ -24,7 +24,7 @@
 .knowledge-panel-heading {
   margin-bottom: 22px;
   padding-bottom: 18px;
-  border-bottom: 1px solid #e2e8f0;
+  border-bottom: 1px solid var(--line);
 }
 .document-library-heading {
   display: flex;
@@ -40,7 +40,7 @@
 .document-library-heading p,
 .knowledge-panel-heading p {
   margin: 0;
-  color: #475569;
+  color: var(--muted);
   font-size: 14px;
 }
 .document-count {
@@ -49,8 +49,8 @@
   flex-shrink: 0;
   padding: 4px 10px;
   border-radius: 999px;
-  background: #f0f5ed;
-  color: #355b3e;
+  background: var(--rose);
+  color: var(--accent);
   font-size: 13px;
   font-weight: 600;
 }
@@ -67,16 +67,16 @@
   align-items: flex-start;
   gap: 3px;
   padding: 16px 18px;
-  border: 1px solid #dbe3ed;
+  border: 1px solid var(--line);
   border-radius: 8px;
-  background: #f8fafc;
+  background: var(--cream);
 }
 .document-list li:hover {
-  border-color: #a9c4a4;
-  background: #f1f6ef;
+  border-color: #b79da3;
+  background: var(--rose);
 }
 .document-meta {
-  color: #64748b;
+  color: var(--muted);
   font-size: 13px;
 }
 @media (max-width: 480px) {

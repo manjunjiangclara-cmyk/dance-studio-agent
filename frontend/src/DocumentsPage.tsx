@@ -480,7 +480,8 @@ export function DocumentsPage({
     <>
       <div className="page-heading">
         <div>
-          <h2>Documents</h2>
+          <div className="eyebrow">Studio knowledge</div>
+          <h1>Documents</h1>
           <p>
             Manage studio reference material. Uploading does not enable a
             document for answers.

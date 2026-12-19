@@ -1,5 +1,5 @@
 import type { Ref } from "react";
-import { Sparkles } from "lucide-react";
+import { PenLine } from "lucide-react";
 
 export function DraftEmailEditor({
   headingId,
@@ -35,7 +35,7 @@ export function DraftEmailEditor({
           Draft email
         </h2>
         <span className="live-ai-badge">
-          <Sparkles size={14} aria-hidden="true" /> AI-assisted drafting
+          <PenLine size={14} aria-hidden="true" /> AI-assisted drafting
         </span>
       </div>
       {description && <p className="live-draft-description">{description}</p>}

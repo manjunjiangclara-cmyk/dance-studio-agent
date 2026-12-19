@@ -9,6 +9,7 @@ import type { useLiveDemo } from "./useLiveDemo";
 export function DemoResponse({
   live,
   separateEvidence = false,
+  proposalInInspector = false,
   savedAnswers = [],
   answersWereSubmitted = false,
   onAnswers,
@@ -19,6 +20,7 @@ export function DemoResponse({
 }: {
   live: ReturnType<typeof useLiveDemo>;
   separateEvidence?: boolean;
+  proposalInInspector?: boolean;
   savedAnswers?: string[];
   answersWereSubmitted?: boolean;
   onAnswers?: (answers: string[], submitted: boolean) => void;
@@ -148,7 +150,10 @@ export function DemoResponse({
     if (result) onClosed?.(live.runToken.current);
   }
   return (
-    <section className="panel" aria-labelledby="draft-heading">
+    <section
+      className={separateEvidence ? "panel" : "panel review-main"}
+      aria-labelledby="draft-heading"
+    >
       <DraftEmailEditor
         headingId="draft-heading"
         inputId={
@@ -222,22 +227,7 @@ export function DemoResponse({
             {edited === null ? "AI-generated draft" : "AI draft edited"} ·{" "}
             {live.model} · Review before approving
           </p>
-          {live.actionProposal && !live.closed && (
-            <>
-              <BookingProposal
-                kind={live.actionProposal.kind}
-                releasesSeat={live.actionProposal.releases_seat}
-                booked={approved}
-                className={live.actionProposal.session.class_name}
-                startsAt={live.actionProposal.session.starts_at}
-                timezone={live.actionProposal.session.timezone}
-                location={live.actionProposal.session.location_name}
-              />
-              <p className="muted footnote">
-                This action is a simulation using fictional records.
-              </p>
-            </>
-          )}
+          {!proposalInInspector && <DemoProposal live={live} />}
           {live.bookingProposed &&
             !live.actionProposal &&
             !approved &&
@@ -248,47 +238,66 @@ export function DemoResponse({
               </p>
             )}
           {!approved && !live.closed && (
-            <div className="demo-revision">
-              <button
-                className="button secondary"
-                disabled={working || Boolean(live.busy) || revisionPending}
-                onClick={() => void regenerate()}
+            <>
+              <div
+                className={separateEvidence ? "demo-revision" : "draft-tools"}
               >
-                Regenerate response
-              </button>
-              {live.revisionGuidance && (
-                <p className="muted">{live.revisionGuidance}</p>
-              )}
-              <label htmlFor="demo-revision-feedback">
-                Feedback for the draft
-              </label>
-              <textarea
-                id="demo-revision-feedback"
-                value={feedback}
-                onChange={(event) => setFeedback(event.target.value)}
-                rows={3}
-                disabled={working || Boolean(live.busy) || revisionPending}
-              />
-              <button
-                className="button secondary"
-                disabled={
-                  working ||
-                  Boolean(live.busy) ||
-                  revisionPending ||
-                  (!feedback.trim() &&
-                    !live.missingInformation.some((_, index) =>
-                      teacherAnswers[index]?.trim(),
-                    ))
+                <button
+                  className={
+                    separateEvidence ? "button secondary" : "text-button"
+                  }
+                  disabled={working || Boolean(live.busy) || revisionPending}
+                  onClick={() => void regenerate()}
+                >
+                  Regenerate response
+                </button>
+                {live.revisionGuidance && (
+                  <p className="muted">{live.revisionGuidance}</p>
+                )}
+              </div>
+              <div
+                className={
+                  separateEvidence ? "demo-revision" : "review-revision"
                 }
-                onClick={() => void applyTeacherAnswers()}
               >
-                {working || live.busy === "revise"
-                  ? "Updating draft…"
-                  : "Update draft"}
-              </button>
-            </div>
+                <label htmlFor="demo-revision-feedback">
+                  <span className={separateEvidence ? undefined : "sr-only"}>
+                    Feedback for the draft
+                  </span>
+                  <textarea
+                    id="demo-revision-feedback"
+                    value={feedback}
+                    onChange={(event) => setFeedback(event.target.value)}
+                    rows={separateEvidence ? 3 : 1}
+                    placeholder="Feedback for the draft"
+                    disabled={working || Boolean(live.busy) || revisionPending}
+                  />
+                </label>
+                <button
+                  className="button secondary"
+                  disabled={
+                    working ||
+                    Boolean(live.busy) ||
+                    revisionPending ||
+                    (!feedback.trim() &&
+                      !live.missingInformation.some((_, index) =>
+                        teacherAnswers[index]?.trim(),
+                      ))
+                  }
+                  onClick={() => void applyTeacherAnswers()}
+                >
+                  {working || live.busy === "revise"
+                    ? "Updating draft…"
+                    : "Update draft"}
+                </button>
+              </div>
+            </>
           )}
-          <div className="demo-review-actions">
+          <div
+            className={
+              separateEvidence ? "demo-review-actions" : "review-actions"
+            }
+          >
             {!live.closed && (
               <button
                 className="button primary"
@@ -413,5 +422,29 @@ export function DemoResponse({
         <SupportingEvidence evidence={live.evidence} showConversationLink />
       )}
     </section>
+  );
+}
+
+export function DemoProposal({
+  live,
+}: {
+  live: ReturnType<typeof useLiveDemo>;
+}) {
+  if (!live.draft || !live.actionProposal || live.closed) return null;
+  return (
+    <>
+      <BookingProposal
+        kind={live.actionProposal.kind}
+        releasesSeat={live.actionProposal.releases_seat}
+        booked={Boolean(live.approval)}
+        className={live.actionProposal.session.class_name}
+        startsAt={live.actionProposal.session.starts_at}
+        timezone={live.actionProposal.session.timezone}
+        location={live.actionProposal.session.location_name}
+      />
+      <p className="muted footnote">
+        This action is a simulation using fictional records.
+      </p>
+    </>
   );
 }

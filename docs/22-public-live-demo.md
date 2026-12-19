@@ -30,6 +30,8 @@ The graph gathers evidence and produces a draft before pausing for review. Visit
 
 The demo uses the same drafting and wording rules as the owner workspace. The visitor reviews the reply; the simulation does not send an email.
 
+Open **Try live review** from the recorded preview at `/demo`, or select an enquiry from `/demo/reviews`. On wide screens the inbox and student record flank the email and draft. On smaller screens trial and absence proposals appear alongside the draft so visitors can check them before approving. Use **Browse recorded examples** in the queue to explore past reviews without starting a live run.
+
 ## Public API
 
 - `GET /api/public-demo/cases/{scenario}` returns the public email messages for one of `booking`, `document`, `noah` or `riley`.

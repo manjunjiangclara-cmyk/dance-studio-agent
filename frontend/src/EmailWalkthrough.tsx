@@ -5,6 +5,7 @@ import {
   type ComponentProps,
   type FormEvent,
 } from "react";
+import { RecordCard } from "./ReviewDesk";
 import { examples } from "./data";
 import { DemoResponse } from "./DemoResponse";
 import { StudentEmailCard } from "./StudentEmailCard";
@@ -95,126 +96,145 @@ export function EmailWalkthrough() {
         </div>
       </header>
 
-      <div className="review-flow">
-        <form className="panel email-form walkthrough-form" onSubmit={start}>
-          <label htmlFor="walkthrough-student">Sender context</label>
-          <select
-            id="walkthrough-student"
-            value={session.student}
-            disabled={Boolean(active || session.previousToken)}
-            onChange={(event) =>
-              update({ ...session, student: event.target.value })
-            }
-          >
-            <option value="new">New enquirer · no history</option>
-            {examples.students.map(({ id, display_name }) => (
-              <option key={id} value={id}>
-                {display_name}
-              </option>
-            ))}
-          </select>
-          {!active && (
-            <>
-              <label htmlFor="walkthrough-email">
-                {latest ? "Follow-up email" : "Student email"}
-              </label>
-              <textarea
-                id="walkthrough-email"
-                rows={6}
-                maxLength={2000}
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                placeholder="Write a fictional enquiry…"
-              />
-              <button className="button primary" disabled={!email.trim()}>
-                {latest ? "Add follow-up email" : "Simulate email"}
-              </button>{" "}
-            </>
+      <div className="owner-overview walkthrough-layout">
+        <div className="review-flow">
+          <form className="panel email-form walkthrough-form" onSubmit={start}>
+            <label htmlFor="walkthrough-student">Sender context</label>
+            <select
+              id="walkthrough-student"
+              value={session.student}
+              disabled={Boolean(active || session.previousToken)}
+              onChange={(event) =>
+                update({ ...session, student: event.target.value })
+              }
+            >
+              <option value="new">New enquirer · no history</option>
+              {examples.students.map(({ id, display_name }) => (
+                <option key={id} value={id}>
+                  {display_name}
+                </option>
+              ))}
+            </select>
+            {!active && (
+              <>
+                <label htmlFor="walkthrough-email">
+                  {latest ? "Follow-up email" : "Student email"}
+                </label>
+                <textarea
+                  id="walkthrough-email"
+                  rows={6}
+                  maxLength={2000}
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  placeholder="Write a fictional enquiry…"
+                />
+                <button className="button primary" disabled={!email.trim()}>
+                  {latest ? "Add follow-up email" : "Simulate email"}
+                </button>{" "}
+              </>
+            )}
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy || (!active && !latest && !email)}
+              onClick={() => {
+                update(emptySession());
+                setEmail("");
+              }}
+            >
+              Start new conversation
+            </button>
+            <p className="muted">
+              Use fictional details only. Review and approve proposed actions to
+              see their simulated results.
+            </p>
+          </form>
+          {messages.length > 0 && (
+            <StudentEmailCard
+              name={student?.display_name || "New enquirer"}
+              messages={messages}
+            />
           )}
-          <button
-            type="button"
-            className="button secondary"
-            disabled={busy || (!active && !latest && !email)}
-            onClick={() => {
-              update(emptySession());
-              setEmail("");
-            }}
-          >
-            Start new conversation
-          </button>
-          <p className="muted">
-            Use fictional details only. Review and approve proposed actions to
-            see their simulated results.
-          </p>
-        </form>
-        {messages.length > 0 && (
-          <StudentEmailCard
-            name={student?.display_name || "New enquirer"}
-            messages={messages}
-          />
-        )}
-        {latest && !active && (
-          <p className="notice" role="status">
-            {latest.closed
-              ? "Review closed in the simulation."
-              : latest.bookingKind === "trial"
-                ? `Trial booked in the simulation. ${latest.bookingDetails}.`
-                : latest.booking
-                  ? `Simulated makeup booking for ${latest.booking}.`
-                  : latest.absenceReleased
-                    ? "Booking cancellation recorded in the simulation."
-                    : latest.absenceRecorded
-                      ? "Absence notice recorded in the simulation."
-                      : "Response approved in the simulation."}{" "}
-            No email was sent.
-          </p>
-        )}
-        {active && (
-          <WalkthroughReview
-            key={active.requestId}
-            input={active}
-            answers={session.answers}
-            answersWereSubmitted={session.answersWereSubmitted}
-            onBusy={setBusy}
-            savedEdit={session.editedReply}
-            onEdit={(editedReply) => update({ ...session, editedReply })}
-            onAnswers={(answers, answersWereSubmitted) =>
-              update({ ...session, answers, answersWereSubmitted })
-            }
-            onApproved={(approval, token) =>
-              update({
-                student: session.student,
-                previousToken: token,
-                turns: [
-                  ...session.turns,
-                  {
-                    email: active.email,
-                    reply: approval.body,
-                    booking: approval.booking?.session.className,
-                    bookingKind: approval.booking_kind,
-                    absenceRecorded: approval.action?.kind === "absence_notice",
-                    absenceReleased:
-                      approval.action?.kind === "absence_notice" &&
-                      approval.action.releases_seat,
-                    bookingDetails: approval.booking
-                      ? `${approval.booking.session.className}, ${approval.booking.session.date} at ${approval.booking.session.time}, ${approval.booking.session.location}`
-                      : undefined,
-                  },
-                ],
-              })
-            }
-            onClosed={(token) =>
-              update({
-                student: session.student,
-                previousToken: token,
-                turns: [
-                  ...session.turns,
-                  { email: active.email, closed: true },
-                ],
-              })
-            }
-          />
-        )}
+          {latest && !active && (
+            <p className="notice" role="status">
+              {latest.closed
+                ? "Review closed in the simulation."
+                : latest.bookingKind === "trial"
+                  ? `Trial booked in the simulation. ${latest.bookingDetails}.`
+                  : latest.booking
+                    ? `Simulated makeup booking for ${latest.booking}.`
+                    : latest.absenceReleased
+                      ? "Booking cancellation recorded in the simulation."
+                      : latest.absenceRecorded
+                        ? "Absence notice recorded in the simulation."
+                        : "Response approved in the simulation."}{" "}
+              No email was sent.
+            </p>
+          )}
+          {active && (
+            <WalkthroughReview
+              key={active.requestId}
+              input={active}
+              answers={session.answers}
+              answersWereSubmitted={session.answersWereSubmitted}
+              onBusy={setBusy}
+              savedEdit={session.editedReply}
+              onEdit={(editedReply) => update({ ...session, editedReply })}
+              onAnswers={(answers, answersWereSubmitted) =>
+                update({ ...session, answers, answersWereSubmitted })
+              }
+              onApproved={(approval, token) =>
+                update({
+                  student: session.student,
+                  previousToken: token,
+                  turns: [
+                    ...session.turns,
+                    {
+                      email: active.email,
+                      reply: approval.body,
+                      booking: approval.booking?.session.className,
+                      bookingKind: approval.booking_kind,
+                      absenceRecorded:
+                        approval.action?.kind === "absence_notice",
+                      absenceReleased:
+                        approval.action?.kind === "absence_notice" &&
+                        approval.action.releases_seat,
+                      bookingDetails: approval.booking
+                        ? `${approval.booking.session.className}, ${approval.booking.session.date} at ${approval.booking.session.time}, ${approval.booking.session.location}`
+                        : undefined,
+                    },
+                  ],
+                })
+              }
+              onClosed={(token) =>
+                update({
+                  student: session.student,
+                  previousToken: token,
+                  turns: [
+                    ...session.turns,
+                    { email: active.email, closed: true },
+                  ],
+                })
+              }
+            />
+          )}
+        </div>
+        <aside className="owner-resources">
+          <div className="studio-photo" />
+          {student && <RecordCard student={student} base="/demo" />}
+          <section className="panel record-card">
+            <h2>Conversation</h2>
+            <p>
+              {student
+                ? "This example uses the selected student’s studio history."
+                : "A new enquirer has no previous studio history."}
+            </p>
+            <p>
+              After reviewing a draft, add a follow-up email to continue the
+              same conversation.
+            </p>
+          </section>
+        </aside>
       </div>
     </>
   );
