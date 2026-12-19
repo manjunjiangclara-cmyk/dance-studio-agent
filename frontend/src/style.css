@@ -3313,6 +3313,9 @@ h3 {
 .demo-revision p {
   margin: 0;
 }
+.demo-revision label {
+  width: 100%;
+}
 .demo-revision textarea {
   width: 100%;
   box-sizing: border-box;

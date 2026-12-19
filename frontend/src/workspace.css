@@ -410,22 +410,6 @@
 .inspector .dashboard-snapshot {
   font-size: 14px;
 }
-.reading .demo-limit {
-  font-size: 13px;
-  background: var(--cream);
-  border: 1px solid var(--line);
-  color: var(--muted);
-  padding: 12px 16px;
-}
-.reading .demo-limit li {
-  margin: 0;
-}
-.reading section[aria-labelledby="conversation-heading"] {
-  border: none;
-  box-shadow: none;
-  padding: 0;
-  margin: 26px 0;
-}
 .reading .live-conversation-message {
   align-items: flex-start;
 }
@@ -552,6 +536,11 @@
   .topbar-actions {
     gap: 12px;
   }
+  .mobile-account {
+    font-size: 14px;
+    overflow-wrap: anywhere;
+    margin: 0 0 16px;
+  }
   .topbar .mode-badge {
     display: none;
   }
@@ -619,25 +608,9 @@
 .document-list .inline-link {
   font-size: 16px;
 }
-.reading .live-conversation-heading p {
-  margin: 0;
-}
 .reading .live-conversation {
   gap: 14px;
   margin-top: 14px;
-}
-.reading .demo-limit {
-  padding: 9px 14px;
-  line-height: 1.45;
-}
-.reading .demo-limit ul {
-  padding-left: 15px;
-}
-.reading .demo-limit li + li {
-  margin: 0;
-}
-.reading section[aria-labelledby="conversation-heading"] {
-  margin: 18px 0;
 }
 .mail-row:focus-visible {
   outline-offset: -4px;
@@ -742,7 +715,8 @@
   width: 7px;
   height: 7px;
 }
-.reading .sr-only {
+.reading .sr-only,
+.live-flow .live-conversation-heading {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -1107,7 +1081,6 @@
 .reading .live-subject .review-request {
   max-width: none;
 }
-.live-flow .live-conversation-heading,
 .live-flow .live-conversation-avatar {
   display: none;
 }
@@ -1123,7 +1096,11 @@
   font-weight: 500;
   margin-bottom: 2px;
 }
-.reading .live-flow .demo-limit {
+.live-flow .demo-limit {
+  font-size: 13px;
+  background: var(--cream);
+  color: var(--muted);
+  border: 1px solid var(--line);
   margin: var(--block) 0 0;
   padding: 12px 16px;
   border-radius: 8px;

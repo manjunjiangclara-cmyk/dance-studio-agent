@@ -428,6 +428,11 @@ export default function App() {
           >
             <X />
           </button>
+          {mobileOpen && ownerReview && identity.authenticated && (
+            <p className="mobile-account">
+              Signed in as {identity.user?.email}
+            </p>
+          )}
           <nav aria-label="Main navigation">
             {[
               {

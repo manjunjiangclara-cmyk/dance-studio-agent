@@ -942,6 +942,10 @@ test("owner review controls fit a narrow screen in response order", async ({
       () => document.documentElement.scrollWidth <= window.innerWidth,
     ),
   ).toBe(true);
+  await page.getByRole("button", { name: "Open menu" }).click();
+  await expect(
+    page.locator("#main-sidebar").getByText("Signed in as owner@example.test"),
+  ).toBeVisible();
 });
 
 test("database browser shows records and complete columns for every example table", async ({
